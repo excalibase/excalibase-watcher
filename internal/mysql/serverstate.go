@@ -47,12 +47,20 @@ func readServerSettings(addr, user, password string, tlsConfig *tls.Config, limi
 	return settings, err
 }
 
+// guardRead is the read the running guard repeats: each call goes over a
+// connection of its own with settingsReadLimit, never over canal's.
+func guardRead(cfg *canal.Config) func() (serverSettings, error) {
+	return func() (serverSettings, error) {
+		return readServerSettings(cfg.Addr, cfg.User, cfg.Password, cfg.TLSConfig, settingsReadLimit)
+	}
+}
+
 // verifyServer reads the server's binlog settings and the login's grants and
 // refuses to start when either is wrong.
-func verifyServer(addr, user, password string, tlsConfig *tls.Config, schemaName string, tables []string) error {
+func verifyServer(cfg *canal.Config, schemaName string, tables []string) error {
 	var settings serverSettings
 	var lines []string
-	err := withTimedConn(addr, user, password, tlsConfig, settingsReadLimit, func(c queryer) (err error) {
+	err := withTimedConn(cfg.Addr, cfg.User, cfg.Password, cfg.TLSConfig, settingsReadLimit, func(c queryer) (err error) {
 		if settings, err = readSettings(c); err != nil {
 			return err
 		}

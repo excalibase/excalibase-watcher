@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-mysql-org/go-mysql/canal"
 	gomysql "github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/go-mysql-org/go-mysql/server"
 )
@@ -105,33 +106,51 @@ func TestTheSettingsAreReadOverTheirOwnConnection(t *testing.T) {
 // A server that accepts and never answers ends the read by itself: nothing
 // the read holds is shared with canal, so shutting canal down cannot wait on it.
 func TestAServerThatNeverAnswersEndsTheReadWithinItsLimit(t *testing.T) {
+	addr := serveSilent(t)
+
+	expectEndedWithError(t, 5*time.Second, func() error {
+		_, err := readServerSettings(addr, fakeUser, fakePass, nil, 300*time.Millisecond)
+		return err
+	})
+}
+
+// serveSilent accepts connections and never says a word on them.
+func serveSilent(t *testing.T) string {
+	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer listener.Close()
+	t.Cleanup(func() { listener.Close() })
 	go func() {
+		var held []net.Conn
+		defer func() {
+			for _, conn := range held {
+				conn.Close()
+			}
+		}()
 		for {
 			conn, err := listener.Accept()
 			if err != nil {
 				return
 			}
-			defer conn.Close()
+			held = append(held, conn)
 		}
 	}()
+	return listener.Addr().String()
+}
+
+// expectEndedWithError fails unless read returns an error within limit.
+func expectEndedWithError(t *testing.T, limit time.Duration, read func() error) {
+	t.Helper()
 	done := make(chan error, 1)
-
-	go func() {
-		_, err := readServerSettings(listener.Addr().String(), fakeUser, fakePass, nil, 300*time.Millisecond)
-		done <- err
-	}()
-
+	go func() { done <- read() }()
 	select {
 	case err := <-done:
 		if err == nil {
 			t.Fatal("a silent server answered")
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(limit):
 		t.Fatal("the read outlasted its limit")
 	}
 }
@@ -183,4 +202,43 @@ func TestTheGIPKSettingIsReadFromTheSession(t *testing.T) {
 	if err != nil || settings.ShowGIPK != "OFF" {
 		t.Fatalf("settings = %+v, err = %v", settings, err)
 	}
+}
+
+// The guard and the start-up check both read with this limit; zero would mean
+// no limit at all.
+func TestTheSettingsReadHasALimit(t *testing.T) {
+	if settingsReadLimit <= 0 {
+		t.Fatalf("settingsReadLimit = %v", settingsReadLimit)
+	}
+}
+
+func TestTheGuardReadsTheSettingsTheCanalConfigPointsAt(t *testing.T) {
+	addr := serveFake(t, &fakeMySQL{answers: goodAnswers(t)})
+
+	settings, err := guardRead(&canal.Config{Addr: addr, User: fakeUser, Password: fakePass})()
+
+	if err != nil || settings.RowImage != "FULL" {
+		t.Fatalf("settings = %+v, err = %v", settings, err)
+	}
+}
+
+// The guard's read gives up on a silent server by itself, so stopping the
+// watcher never waits on it.
+func TestTheGuardsReadEndsOnASilentServer(t *testing.T) {
+	t.Parallel()
+	read := guardRead(&canal.Config{Addr: serveSilent(t), User: fakeUser, Password: fakePass})
+
+	expectEndedWithError(t, settingsReadLimit+5*time.Second, func() error {
+		_, err := read()
+		return err
+	})
+}
+
+func TestTheStartUpCheckEndsOnASilentServer(t *testing.T) {
+	t.Parallel()
+	cfg := &canal.Config{Addr: serveSilent(t), User: fakeUser, Password: fakePass}
+
+	expectEndedWithError(t, settingsReadLimit+5*time.Second, func() error {
+		return verifyServer(cfg, "app", nil)
+	})
 }
