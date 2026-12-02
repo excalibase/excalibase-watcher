@@ -102,7 +102,9 @@ func readSettings(c queryer) (serverSettings, error) {
 }
 
 const (
-	gipkQuery = "SELECT @@GLOBAL.show_gipk_in_create_table_and_information_schema"
+	// The session value is what decides whether canal's session sees the
+	// column; a fresh session takes it from the global one or init_connect.
+	gipkQuery = "SELECT @@SESSION.show_gipk_in_create_table_and_information_schema"
 	// errUnknownSystemVariable is MySQL error 1193.
 	errUnknownSystemVariable = 1193
 )

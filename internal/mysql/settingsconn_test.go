@@ -169,3 +169,18 @@ func TestTheGuardTreatsAFailedReadAsNotReady(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+// canal's session sees the session value, so that is the one read, on a fresh
+// session like canal's own.
+func TestTheGIPKSettingIsReadFromTheSession(t *testing.T) {
+	answers := goodAnswers(t)
+	delete(answers, gipkQuery)
+	answers["SELECT @@SESSION.show_gipk_in_create_table_and_information_schema"] = textRow(t, "0")
+	addr := serveFake(t, &fakeMySQL{answers: answers})
+
+	settings, err := readServerSettings(addr, fakeUser, fakePass, nil, answerLimit)
+
+	if err != nil || settings.ShowGIPK != "OFF" {
+		t.Fatalf("settings = %+v, err = %v", settings, err)
+	}
+}
