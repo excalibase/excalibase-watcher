@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"math"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -126,6 +127,12 @@ func (l *Listener) Start(ctx context.Context) error {
 	l.wg.Add(1)
 	go func() {
 		defer l.wg.Done()
+		watchSettings(ctx, guardInterval, func() (serverSettings, error) { return readSettings(c) }, l.haltOnDrift)
+	}()
+
+	l.wg.Add(1)
+	go func() {
+		defer l.wg.Done()
 		l.reportFailure(streamFrom(c, startSet))
 	}()
 
@@ -139,7 +146,23 @@ func (l *Listener) reportFailure(err error) {
 		return
 	}
 	slog.Error("canal stopped with error", "error", err)
-	l.failed <- err
+	l.fail(err)
+}
+
+// fail reports the first failure; a later one adds nothing, and must not block
+// the goroutine that found it.
+func (l *Listener) fail(err error) {
+	select {
+	case l.failed <- err:
+	default:
+	}
+}
+
+// haltOnDrift stops publishing at once and tells the watcher to exit.
+func (l *Listener) haltOnDrift(err error) {
+	slog.Error("mysql: the server's binlog settings changed, refusing to publish", "error", err)
+	l.handler.halt(err)
+	l.fail(err)
 }
 
 // streamFrom runs canal from the GTID set. A server that has executed nothing
@@ -319,11 +342,16 @@ func (l *Listener) runSnapshot() error {
 	}
 }
 
-func rowToJSON(table *schema.Table, row []interface{}) string {
+// rowToJSON writes the row as a JSON object. A column the image skipped has no
+// key at all: its value is unknown, which a consumer must not read as NULL.
+func rowToJSON(table *schema.Table, row []interface{}, skipped []int) string {
 	var sb strings.Builder
 	sb.WriteByte('{')
 	for i, col := range table.Columns {
-		if i > 0 {
+		if slices.Contains(skipped, i) {
+			continue
+		}
+		if sb.Len() > 1 {
 			sb.WriteString(", ")
 		}
 		sb.WriteByte('"')

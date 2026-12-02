@@ -18,18 +18,21 @@ type serverSettings struct {
 	RowImage     string
 	GTIDMode     string
 	EnforceGTID  string
+	// RowValueOptions must be empty: PARTIAL_JSON makes an update carry a diff
+	// of a JSON column instead of its value.
+	RowValueOptions string
 }
 
 const settingsQuery = "SELECT @@GLOBAL.log_bin, @@GLOBAL.binlog_format, @@GLOBAL.binlog_row_image, " +
-	"@@GLOBAL.gtid_mode, @@GLOBAL.enforce_gtid_consistency"
+	"@@GLOBAL.gtid_mode, @@GLOBAL.enforce_gtid_consistency, @@GLOBAL.binlog_row_value_options"
 
-// checkServer returns every reason the watcher cannot stream from this
-// server, so one start-up tells the operator the whole list.
-func checkServer(s serverSettings, grants []string, schemaName string, tables []string) error {
+// settingsProblems lists every setting that stops the binlog from holding whole
+// rows the watcher can publish as they are.
+func settingsProblems(s serverSettings) []string {
 	var problems []string
 	want := func(name, got, expected string) {
 		if !strings.EqualFold(got, expected) {
-			problems = append(problems, fmt.Sprintf("%s is %q, must be %s", name, got, expected))
+			problems = append(problems, fmt.Sprintf("%s is %q, must be %s", name, got, wantedText(expected)))
 		}
 	}
 	want("log_bin", s.LogBin, "1")
@@ -37,11 +40,35 @@ func checkServer(s serverSettings, grants []string, schemaName string, tables []
 	want("binlog_row_image", s.RowImage, "FULL")
 	want("gtid_mode", s.GTIDMode, "ON")
 	want("enforce_gtid_consistency", s.EnforceGTID, "ON")
-	problems = append(problems, missingGrants(grants, schemaName, tables)...)
+	want("binlog_row_value_options", s.RowValueOptions, "")
+	return problems
+}
+
+func wantedText(expected string) string {
+	if expected == "" {
+		return "empty"
+	}
+	return expected
+}
+
+// checkServer returns every reason the watcher cannot stream from this
+// server, so one start-up tells the operator the whole list.
+func checkServer(s serverSettings, grants []string, schemaName string, tables []string) error {
+	problems := append(settingsProblems(s), missingGrants(grants, schemaName, tables)...)
 	if len(problems) == 0 {
 		return nil
 	}
 	return fmt.Errorf("%w: %s", ErrServerNotReady, strings.Join(problems, "; "))
+}
+
+// settingsDrift is the start-up check of the settings alone, for a server that
+// was sound when streaming began.
+func settingsDrift(s serverSettings) error {
+	problems := settingsProblems(s)
+	if len(problems) == 0 {
+		return nil
+	}
+	return fmt.Errorf("%w: %s changed while streaming", ErrServerNotReady, strings.Join(problems, "; "))
 }
 
 // grantLine is `GRANT <privileges> ON <scope> TO ...` from SHOW GRANTS.

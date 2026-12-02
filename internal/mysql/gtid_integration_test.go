@@ -453,3 +453,84 @@ func TestResetTokenIsOneShotAcrossRestarts(t *testing.T) {
 	defer stop()
 	expectNames(t, names, "while-down-1")
 }
+
+func startListener(t *testing.T, addr string) (*Listener, <-chan cdc.Event) {
+	t.Helper()
+	cfg := makeMySQLConfig(addr)
+	cfg.OffsetFile = filepath.Join(t.TempDir(), "o.json")
+	cfg.Tables = []string{"cdc_test_users"}
+	svc := cdc.NewService()
+	t.Cleanup(svc.Shutdown)
+	listener, err := NewListener(cfg, svc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	events, unsub := svc.Subscribe("cdc_test_users")
+	t.Cleanup(unsub)
+	if err := listener.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(listener.Stop)
+	svc.MarkRunning()
+	return listener, events
+}
+
+// A global switch to a minimal image would hand out rows with columns missing:
+// the watcher stops instead of publishing them.
+func TestMinimalImageSwitchedOnWhileStreamingStopsThePublishing(t *testing.T) {
+	addr, _, cleanup := setupMySQL(t)
+	defer cleanup()
+	listener, _ := startListener(t, addr)
+
+	execMySQL(t, addr, "SET GLOBAL binlog_row_image=MINIMAL")
+	defer execMySQL(t, addr, "SET GLOBAL binlog_row_image=FULL")
+
+	select {
+	case err := <-listener.Failed():
+		if !errors.Is(err, ErrServerNotReady) || !strings.Contains(err.Error(), "binlog_row_image") {
+			t.Fatalf("err = %v, want ErrServerNotReady naming binlog_row_image", err)
+		}
+	case <-time.After(60 * time.Second):
+		t.Fatal("a minimal row image did not stop the watcher")
+	}
+}
+
+// One session can write a minimal image whatever the global setting says; the
+// columns it leaves out are not published as NULL.
+func TestASessionsMinimalImageLeavesItsSkippedColumnsOut(t *testing.T) {
+	addr, _, cleanup := setupMySQL(t)
+	defer cleanup()
+	_, events := startListener(t, addr)
+	insertRows(t, addr, "row", 1)
+	<-events
+	db := openTestDB(t, addr, 5, time.Second)
+	defer db.Close()
+	conn, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	for _, statement := range []string{
+		"SET SESSION binlog_row_image='MINIMAL'",
+		"UPDATE cdc_test_users SET active = false WHERE name = 'row-1'",
+	} {
+		if _, err := conn.ExecContext(context.Background(), statement); err != nil {
+			t.Fatalf("%s: %v", statement, err)
+		}
+	}
+
+	select {
+	case event := <-events:
+		if event.Type != cdc.Update {
+			t.Fatalf("got %s, want an update", event.Type)
+		}
+		if strings.Contains(event.Data, `"email"`) || strings.Contains(event.Data, `"name"`) {
+			t.Fatalf("a skipped column was published: %s", event.Data)
+		}
+		if !strings.Contains(event.Data, `"active":0`) {
+			t.Fatalf("the changed column is missing: %s", event.Data)
+		}
+	case <-time.After(60 * time.Second):
+		t.Fatal("the update was never published")
+	}
+}

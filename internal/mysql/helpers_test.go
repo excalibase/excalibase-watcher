@@ -118,7 +118,7 @@ func TestRowToJSON(t *testing.T) {
 		},
 	}
 	row := []interface{}{int64(1), "Alice", nil}
-	got := rowToJSON(table, row)
+	got := rowToJSON(table, row, nil)
 	want := `{"id":1, "name":"Alice", "email":null}`
 	if got != want {
 		t.Errorf("got %q, want %q", got, want)

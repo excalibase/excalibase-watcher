@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"sync/atomic"
 
 	"github.com/excalibase/watcher-go/internal/cdc"
 	"github.com/go-mysql-org/go-mysql/canal"
@@ -31,6 +32,9 @@ type eventHandler struct {
 	// so far.
 	open   gomysql.GTIDSet
 	events int
+	// halted is the reason publishing stopped; the guard sets it from another
+	// goroutine, so every row after it is refused.
+	halted atomic.Pointer[error]
 }
 
 // errUnplacedRow means an event arrived outside any transaction, so no message
@@ -65,16 +69,34 @@ func (h *eventHandler) nextSourceID(suffix string) (string, error) {
 	return id, nil
 }
 
+// halt makes every later row an error, so streaming ends instead of publishing.
+func (h *eventHandler) halt(reason error) {
+	h.halted.CompareAndSwap(nil, &reason)
+}
+
 func (h *eventHandler) OnRow(e *canal.RowsEvent) error {
+	if reason := h.halted.Load(); reason != nil {
+		return *reason
+	}
+	image := func(i int) string { return rowToJSON(e.Table, e.Rows[i], skippedAt(e, i)) }
 	switch e.Action {
 	case canal.InsertAction:
-		return h.emitRows(e, cdc.Insert, "INSERT", 1, func(i int) string { return rowToJSON(e.Table, e.Rows[i]) })
+		return h.emitRows(e, cdc.Insert, "INSERT", 1, image)
 	case canal.DeleteAction:
-		return h.emitRows(e, cdc.Delete, "DELETE", 1, func(i int) string { return rowToJSON(e.Table, e.Rows[i]) })
+		return h.emitRows(e, cdc.Delete, "DELETE", 1, image)
 	case canal.UpdateAction:
 		return h.emitRows(e, cdc.Update, "UPDATE", 2, func(i int) string {
-			return fmt.Sprintf(`{"old":%s, "new":%s}`, rowToJSON(e.Table, e.Rows[i]), rowToJSON(e.Table, e.Rows[i+1]))
+			return fmt.Sprintf(`{"old":%s, "new":%s}`, image(i), image(i+1))
 		})
+	}
+	return nil
+}
+
+// skippedAt is the columns the binlog left out of row i: a MINIMAL or NOBLOB
+// image does not carry them, and they are not NULL.
+func skippedAt(e *canal.RowsEvent, i int) []int {
+	if i < len(e.SkippedColumns) {
+		return e.SkippedColumns[i]
 	}
 	return nil
 }
@@ -138,7 +160,7 @@ func (h *eventHandler) foldOpen() error {
 	if !ok || !openOK {
 		return errors.New("mysql: GTID sets of an unexpected flavor")
 	}
-	if err := executed.Add(*open); err != nil {
+	if err := executed.Update(open.String()); err != nil {
 		return fmt.Errorf("adding %s to the executed set: %w", h.open, err)
 	}
 	return nil
