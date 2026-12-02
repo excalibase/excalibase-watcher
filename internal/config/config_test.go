@@ -483,3 +483,44 @@ func TestMySQLOffsetSettingsAreOnlyCheckedWhenMySQLIsOn(t *testing.T) {
 		}
 	}
 }
+
+func loadPostgresYAML(t *testing.T, body string) (*Config, error) {
+	t.Helper()
+	cfgFile := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(cfgFile, []byte("postgres:\n"+body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return Load(cfgFile)
+}
+
+func TestPostgresModeDefaultsToPlainAndAcceptsDocumentdb(t *testing.T) {
+	plain, err := loadPostgresYAML(t, "  enabled: true\n")
+	if err != nil || plain.Postgres.Mode != "" {
+		t.Fatalf("default mode %q, err %v", plain.Postgres.Mode, err)
+	}
+	if plain.Postgres.NamesBucket != "WATCHER_PG_NAMES" || plain.Postgres.NamesReplicas != 3 {
+		t.Errorf("names bucket %q replicas %d", plain.Postgres.NamesBucket, plain.Postgres.NamesReplicas)
+	}
+	documents, err := loadPostgresYAML(t, "  enabled: true\n  mode: documentdb\n")
+	if err != nil || documents.Postgres.Mode != "documentdb" {
+		t.Fatalf("mode %q, err %v", documents.Postgres.Mode, err)
+	}
+}
+
+func TestPostgresModeRefusesAnythingElse(t *testing.T) {
+	if _, err := loadPostgresYAML(t, "  enabled: true\n  mode: mongo\n"); err == nil {
+		t.Fatal("an unknown mode was accepted")
+	}
+}
+
+func TestDocumentNamesSettingsAreCheckedOnlyInDocumentMode(t *testing.T) {
+	if _, err := loadPostgresYAML(t, "  enabled: true\n  names_bucket: \"bad name!\"\n"); err != nil {
+		t.Fatalf("a plain Postgres watcher was stopped by a document setting: %v", err)
+	}
+	if _, err := loadPostgresYAML(t, "  enabled: true\n  mode: documentdb\n  names_bucket: \"bad name!\"\n"); err == nil {
+		t.Fatal("a bad bucket name was accepted")
+	}
+	if _, err := loadPostgresYAML(t, "  enabled: true\n  mode: documentdb\n  names_replicas: 6\n"); err == nil {
+		t.Fatal("names_replicas 6 was accepted")
+	}
+}

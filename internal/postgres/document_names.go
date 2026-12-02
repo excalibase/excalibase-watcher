@@ -136,6 +136,13 @@ func dropNamed(from map[int64]CollectionName, database, collection string) {
 	}
 }
 
+// PendingAt is whether a change at or before lsn is not yet part of a saved map.
+func (m *NameMap) PendingAt(lsn pglogrepl.LSN) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return len(m.changes) > 0 && m.changes[0].lsn <= lsn
+}
+
 // Compact makes the map as of lsn the base and forgets the changes behind it,
 // once that position is saved.
 func (m *NameMap) Compact(lsn pglogrepl.LSN) {

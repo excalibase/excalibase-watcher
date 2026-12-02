@@ -45,7 +45,10 @@ type Listener struct {
 	txnIndex int
 	registry *slotRegistry
 	cleaner  *slotCleaner
-	sampler  *slotSampler
+	// names and nameStore are set in document mode only.
+	names     *NameMap
+	nameStore NameStore
+	sampler   *slotSampler
 
 	conn *pgconn.PgConn
 	// maintenance serves slot-stat sampling; separate from the replication
@@ -148,7 +151,12 @@ func (l *Listener) Start(ctx context.Context) error {
 	// Registered before the slot exists so a concurrent cleanup never sees an
 	// unowned slot.
 	l.setupSlotOwnership(ctx, setupConn)
-	if l.cfg.CreateSlot {
+	if l.documentMode() {
+		if err := l.startDocumentNames(ctx, setupConn); err != nil {
+			setupConn.Close(ctx)
+			return err
+		}
+	} else if l.cfg.CreateSlot {
 		if err := createReplicationSlotIfNotExists(ctx, setupConn, l.cfg.SlotName); err != nil {
 			setupConn.Close(ctx)
 			return err
@@ -434,6 +442,9 @@ func (l *Listener) connectAndStream(ctx context.Context) error {
 // treats it as "no progress" while still counting it as a keepalive reply.
 func (l *Listener) sendStatus(ctx context.Context, conn *pgconn.PgConn, state *replicationState) error {
 	flush := l.ack.Flush()
+	if err := l.saveNames(flush); err != nil {
+		return err
+	}
 	err := pglogrepl.SendStandbyStatusUpdate(ctx, conn,
 		pglogrepl.StandbyStatusUpdate{WALWritePosition: flush})
 	if err != nil {

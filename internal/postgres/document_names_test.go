@@ -176,3 +176,22 @@ type failingNameStore struct{}
 
 func (failingNameStore) Load() (*NamesState, error) { return nil, errors.New("kv down") }
 func (failingNameStore) Save(NamesState) error      { return nil }
+
+func TestOnlyChangesAtOrBeforeTheAckedPositionAreDueToBeSaved(t *testing.T) {
+	names := NewNameMap()
+	names.Set(pglogrepl.LSN(20), 1, "shop", "orders")
+
+	if names.PendingAt(pglogrepl.LSN(19)) {
+		t.Fatal("a change after the acked position was due")
+	}
+	if !names.PendingAt(pglogrepl.LSN(20)) {
+		t.Fatal("a change at the acked position was not due")
+	}
+	names.Compact(pglogrepl.LSN(20))
+	if names.PendingAt(pglogrepl.LSN(99)) {
+		t.Fatal("a saved change is still due")
+	}
+	if _, collection, _ := names.Name(1); collection != "orders" {
+		t.Fatal("compacting lost the name")
+	}
+}
