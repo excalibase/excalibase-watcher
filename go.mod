@@ -16,6 +16,7 @@ require (
 	github.com/testcontainers/testcontainers-go v0.41.0
 	github.com/testcontainers/testcontainers-go/modules/nats v0.41.0
 	github.com/testcontainers/testcontainers-go/modules/postgres v0.41.0
+	go.mongodb.org/mongo-driver/v2 v2.10.1
 )
 
 require (

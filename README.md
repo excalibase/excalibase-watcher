@@ -92,6 +92,18 @@ If the database role cannot create the registry table, the watcher logs a warnin
 
 **Ack ordering.** The slot's `confirmed_flush_lsn` only advances past an event once JetStream has acknowledged it: the listener remembers the LSN of every publishable event it hands to the bus and holds the standby status at the last acked LSN while any is outstanding. A failed publish is retried with backoff (never skipped), so a crash or restart re-streams exactly the unpublished tail. Without a NATS publisher (`nats.enabled=false`) every received LSN is confirmed.
 
+### DocumentDB mode
+
+`postgres.mode: documentdb` (`WATCHER_POSTGRES_MODE`) reads a DocumentDB cluster's data tables (`documentdb_data.documents_<id>`) as MongoDB collections: an event's schema is the database, its table the collection, its data the document as canonical extended JSON (`{"$numberInt": "10"}`, so types survive).
+
+- Updates and deletes are published only when the old image is the whole document, which needs `REPLICA IDENTITY FULL` on the collection's table. A change without a whole image is not published: it is counted in `cdc_documentdb_events_withheld_total{reason}` and logged once per table and reason. Inserts need no old image, but are withheld too when the collection has no known name, the document cannot be decoded, or the event is too large for NATS (below).
+- The document column is read as bson's default text output, the `BSONHEX` form, and decoded in the watcher; extended JSON is accepted as well. The connection does not switch bson's text setting to JSON: decoding the raw bytes leaves no setting to get wrong. This has been tested against a DocumentDB-shaped schema on plain Postgres only; a test pinned to a real DocumentDB image is still owed.
+- A document event too large for NATS is dropped and counted (`reason="oversized"`), not cut down to its `_id` as row events are: the engine reads a missing field as a value, so a document without its fields could be judged wrong. This differs from the design on purpose.
+- A Citus distributed table in `documentdb_data` stops the start: document mode reads single-node collections only.
+- The publication must include `documentdb_data` and the table `documentdb_api_catalog.collections`; the catalog is how a rename or drop reaches the watcher in stream order. The watcher role needs REPLICATION and SELECT on the catalog.
+- The map of collection ids to names is saved to the JetStream bucket `postgres.names_bucket` (`WATCHER_PG_NAMES`) together with the position it is as of. A new slot reads the catalog in the slot's own snapshot. If the slot exists but the saved map does not, the watcher refuses to start rather than name old changes by today's names; drop the slot to begin again.
+- `postgres.names_replicas` (1 to 5, default 3) is how many NATS servers keep that bucket.
+
 ## Configuration
 
 YAML file (default `config.yaml`) with environment variable override via `WATCHER_*` prefix. Nested keys use `_` as separator: `postgres.password` → `WATCHER_POSTGRES_PASSWORD`.

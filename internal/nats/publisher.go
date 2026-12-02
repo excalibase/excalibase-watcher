@@ -302,7 +302,11 @@ func (p *Publisher) publish(ctx context.Context, event cdc.Event) error {
 	}
 
 	err := p.send(ctx, subject, event, msgID)
-	if isTooLarge(err) {
+	if isTooLarge(err) && event.Whole {
+		metrics.DocumentEventsWithheld.WithLabelValues("oversized").Inc()
+		slog.Error("document too large for NATS, not published", "schema", event.Schema, "table", event.Table, "lsn", event.LSN)
+		err = nil
+	} else if isTooLarge(err) {
 		err = p.sendTruncated(ctx, subject, event, msgID)
 	}
 	if err != nil {

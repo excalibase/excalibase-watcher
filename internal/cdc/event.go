@@ -94,6 +94,9 @@ type Event struct {
 	DataTruncated bool `json:"dataTruncated,omitempty"`
 	// KeyColumns names the row's replica identity columns, when known.
 	KeyColumns []string `json:"-"`
+	// Whole marks an event that is useless cut down to its key: a document
+	// is judged by every field, so one too large for the bus is not published.
+	Whole bool `json:"-"`
 }
 
 func NewEvent(typ EventType, schema, table, data, rawMessage, lsn string) Event {

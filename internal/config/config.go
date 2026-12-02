@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"regexp"
@@ -40,7 +41,17 @@ type PostgresConfig struct {
 	// OwnerID identifies this watcher in the slot owner registry (default: hostname).
 	OwnerID     string            `mapstructure:"owner_id"`
 	SlotCleanup SlotCleanupConfig `mapstructure:"slot_cleanup"`
+	// Mode is "" for plain PostgreSQL rows or "documentdb" to publish
+	// DocumentDB's collections as MongoDB documents.
+	Mode string `mapstructure:"mode"`
+	// NamesBucket and NamesReplicas keep, in document mode, the map of
+	// collection ids to names together with the position it is as of.
+	NamesBucket   string `mapstructure:"names_bucket"`
+	NamesReplicas int    `mapstructure:"names_replicas"`
 }
+
+// ModeDocumentDB is Postgres.Mode for a DocumentDB cluster.
+const ModeDocumentDB = "documentdb"
 
 // SlotCleanupConfig controls orphaned replication slot detection and removal.
 type SlotCleanupConfig struct {
@@ -122,6 +133,8 @@ func Load(cfgFile string) (*Config, error) {
 	v.SetDefault("postgres.snapshot_chunk_size", 10000)
 	v.SetDefault("postgres.slot_stats_interval_seconds", 15)
 	v.SetDefault("postgres.owner_id", defaultOwnerID())
+	v.SetDefault("postgres.names_bucket", "WATCHER_PG_NAMES")
+	v.SetDefault("postgres.names_replicas", 3)
 	v.SetDefault("postgres.slot_cleanup.enabled", true)
 	v.SetDefault("postgres.slot_cleanup.interval_minutes", 10)
 	v.SetDefault("postgres.slot_cleanup.stale_after_minutes", 30)
@@ -167,6 +180,9 @@ func Load(cfgFile string) (*Config, error) {
 	v.BindEnv("postgres.url", "WATCHER_POSTGRES_URL")
 	v.BindEnv("postgres.username", "WATCHER_POSTGRES_USERNAME")
 	v.BindEnv("postgres.password", "WATCHER_POSTGRES_PASSWORD")
+	v.BindEnv("postgres.mode", "WATCHER_POSTGRES_MODE")
+	v.BindEnv("postgres.names_bucket", "WATCHER_POSTGRES_NAMES_BUCKET")
+	v.BindEnv("postgres.names_replicas", "WATCHER_POSTGRES_NAMES_REPLICAS")
 	v.BindEnv("mysql.host", "WATCHER_MYSQL_HOST")
 	v.BindEnv("mysql.username", "WATCHER_MYSQL_USERNAME")
 	v.BindEnv("mysql.password", "WATCHER_MYSQL_PASSWORD")
@@ -191,6 +207,10 @@ func Load(cfgFile string) (*Config, error) {
 		return nil, fmt.Errorf("mysql: %w", err)
 	}
 
+	if err := validatePostgresMode(cfg.Postgres); err != nil {
+		return nil, err
+	}
+
 	if cfg.MySQL.Enabled {
 		if !bucketName.MatchString(cfg.MySQL.OffsetBucket) {
 			return nil, fmt.Errorf("mysql: invalid offset_bucket %q: use letters, digits, - and _", cfg.MySQL.OffsetBucket)
@@ -205,6 +225,27 @@ func Load(cfgFile string) (*Config, error) {
 	}
 
 	return &cfg, nil
+}
+
+func validatePostgresMode(pg PostgresConfig) error {
+	switch pg.Mode {
+	case "":
+		return nil
+	case ModeDocumentDB:
+	default:
+		return fmt.Errorf("postgres: unknown mode %q (use %q or leave it empty)", pg.Mode, ModeDocumentDB)
+	}
+	if pg.CreatePublication || pg.CaptureDDL || (pg.SnapshotMode != "" && pg.SnapshotMode != "none") {
+		return errors.New("postgres: documentdb mode needs create_publication off, capture_ddl off and snapshot_mode none: " +
+			"the publication is provisioned, and no table outside the collections may be read")
+	}
+	if !bucketName.MatchString(pg.NamesBucket) {
+		return fmt.Errorf("postgres: invalid names_bucket %q: use letters, digits, - and _", pg.NamesBucket)
+	}
+	if pg.NamesReplicas < 1 || pg.NamesReplicas > 5 {
+		return fmt.Errorf("postgres: names_replicas %d: must be 1 to 5", pg.NamesReplicas)
+	}
+	return nil
 }
 
 var bucketName = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)

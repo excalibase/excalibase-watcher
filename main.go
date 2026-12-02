@@ -125,6 +125,14 @@ func startPostgres(ctx context.Context, cfg *config.Config, service *cdc.Service
 		// Wired before Start so no event can be published without being observed;
 		// the slot is only confirmed up to what NATS has acknowledged.
 		pub.AddOnPublished(pgListener.PublishedObserver())
+		if cfg.Postgres.Mode == config.ModeDocumentDB {
+			store, err := pglistener.NewKVNameStore(ctx, pub.JetStream(), cfg.Postgres.NamesBucket,
+				pglistener.NamesKey(cfg.NATS.SubjectPrefix, cfg.Postgres.SlotName), cfg.Postgres.NamesReplicas)
+			if err != nil {
+				return nil, fmt.Errorf("opening the documentdb names store: %w", err)
+			}
+			pgListener.SetNameStore(store)
+		}
 	}
 	if err := pgListener.Start(ctx); err != nil {
 		return nil, fmt.Errorf("starting postgres listener: %w", err)

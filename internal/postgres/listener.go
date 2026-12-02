@@ -45,7 +45,10 @@ type Listener struct {
 	txnIndex int
 	registry *slotRegistry
 	cleaner  *slotCleaner
-	sampler  *slotSampler
+	// names and nameStore are set in document mode only.
+	names     *NameMap
+	nameStore NameStore
+	sampler   *slotSampler
 
 	conn *pgconn.PgConn
 	// maintenance serves slot-stat sampling; separate from the replication
@@ -148,7 +151,12 @@ func (l *Listener) Start(ctx context.Context) error {
 	// Registered before the slot exists so a concurrent cleanup never sees an
 	// unowned slot.
 	l.setupSlotOwnership(ctx, setupConn)
-	if l.cfg.CreateSlot {
+	if l.documentMode() {
+		if err := l.startDocumentNames(ctx, setupConn); err != nil {
+			setupConn.Close(ctx)
+			return err
+		}
+	} else if l.cfg.CreateSlot {
 		if err := createReplicationSlotIfNotExists(ctx, setupConn, l.cfg.SlotName); err != nil {
 			setupConn.Close(ctx)
 			return err
@@ -330,20 +338,26 @@ func (l *Listener) recreateUnusableSlot(ctx context.Context) error {
 	if !l.cfg.CreateSlot {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, maintenanceQueryTimeout)
+	ctx, cancel := context.WithTimeout(ctx, 4*maintenanceQueryTimeout)
 	defer cancel()
 	stats, lookupErr := querySlotStats(ctx, l.maintenance, l.cfg.SlotName)
 	needsRecreating, err := slotNeedsRecreating(stats, lookupErr)
 	if err != nil || !needsRecreating {
 		return err
 	}
-	if lookupErr == nil {
-		if err := dropReplicationSlot(ctx, l.maintenance, l.cfg.SlotName); err != nil {
-			return fmt.Errorf("dropping invalidated slot: %w", err)
+	if l.documentMode() {
+		if err := l.recreateDocumentSlot(ctx); err != nil {
+			return err
 		}
-	}
-	if err := createReplicationSlotIfNotExists(ctx, l.maintenance, l.cfg.SlotName); err != nil {
-		return err
+	} else {
+		if lookupErr == nil {
+			if err := dropReplicationSlot(ctx, l.maintenance, l.cfg.SlotName); err != nil {
+				return fmt.Errorf("dropping invalidated slot: %w", err)
+			}
+		}
+		if err := createReplicationSlotIfNotExists(ctx, l.maintenance, l.cfg.SlotName); err != nil {
+			return err
+		}
 	}
 	metrics.IncSlotRecreated()
 	slog.Error("replication slot recreated at the current WAL position; changes since its last confirmed position are lost",
@@ -399,6 +413,9 @@ func (l *Listener) connectAndStream(ctx context.Context) error {
 		return err
 	}
 
+	if err := l.rewindNames(ctx); err != nil {
+		return err
+	}
 	l.ack.NewSession()
 	state := &replicationState{lastStatus: time.Now(), lastMessage: time.Now()}
 	l.parser.SetLSNProvider(func() string { return state.receivedLSN.String() })
@@ -434,6 +451,9 @@ func (l *Listener) connectAndStream(ctx context.Context) error {
 // treats it as "no progress" while still counting it as a keepalive reply.
 func (l *Listener) sendStatus(ctx context.Context, conn *pgconn.PgConn, state *replicationState) error {
 	flush := l.ack.Flush()
+	if err := l.saveNames(ctx, flush); err != nil {
+		return err
+	}
 	err := pglogrepl.SendStandbyStatusUpdate(ctx, conn,
 		pglogrepl.StandbyStatusUpdate{WALWritePosition: flush})
 	if err != nil {

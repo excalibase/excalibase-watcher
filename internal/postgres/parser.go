@@ -65,6 +65,7 @@ type Parser struct {
 	lsnProvider  func() string   // optional: provides current LSN for schema history
 	txnFinalLSN  pglogrepl.LSN
 	txnEndLSN    pglogrepl.LSN
+	documents    *documentMode // nil unless EnableDocuments
 }
 
 func NewParser(tableFilter map[string]struct{}, captureDDL bool, schemaStore schema.HistoryStore) *Parser {
@@ -216,6 +217,10 @@ func (p *Parser) parseInsert(buf *reader, lsn string) *cdc.Event {
 		return nil
 	}
 
+	if p.documents != nil {
+		return p.parseDocumentInsert(buf, rel, lsn)
+	}
+
 	// DDL log table interception
 	if p.captureDDL && rel.Name == ddlLogTable {
 		buf.readByte() // skip tuple type
@@ -241,6 +246,9 @@ func (p *Parser) parseUpdate(buf *reader, lsn string) *cdc.Event {
 	if rel == nil {
 		slog.Warn(unknownRelationMsg, "id", relID)
 		return nil
+	}
+	if p.documents != nil {
+		return p.parseDocumentUpdate(buf, rel, lsn)
 	}
 	if !p.passesFilter(rel.Name) {
 		return nil
@@ -285,6 +293,9 @@ func (p *Parser) parseDelete(buf *reader, lsn string) *cdc.Event {
 		slog.Warn(unknownRelationMsg, "id", relID)
 		return nil
 	}
+	if p.documents != nil {
+		return p.parseDocumentDelete(buf, rel, lsn)
+	}
 	if !p.passesFilter(rel.Name) {
 		return nil
 	}
@@ -311,6 +322,10 @@ func (p *Parser) parseTruncate(buf *reader, lsn string) *cdc.Event {
 		rel := p.relationMap[relID]
 		if rel == nil {
 			continue
+		}
+		if p.documents != nil {
+			p.withholdOutsideDocuments(rel, reasonTruncate)
+			continue // a mass delete has no row images to judge
 		}
 		if !p.passesFilter(rel.Name) {
 			continue
