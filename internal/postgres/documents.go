@@ -1,0 +1,214 @@
+package postgres
+
+import (
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/excalibase/watcher-go/internal/cdc"
+	"github.com/excalibase/watcher-go/internal/metrics"
+	"go.mongodb.org/mongo-driver/v2/bson"
+)
+
+// documentSchema holds DocumentDB's data tables: one documents_<collection id>
+// per collection, with the document in a bson column.
+const documentSchema = "documentdb_data"
+
+const (
+	documentColumn = "document"
+	bsonHexPrefix  = "BSONHEX"
+	// documentKey is what a document is identified by in an event: its _id.
+	documentKey = "_id"
+)
+
+// Reasons a DocumentDB change is not published; each is a label of
+// cdc_documentdb_events_withheld_total.
+const (
+	reasonPartialImage      = "partial_image"
+	reasonUnknownCollection = "unknown_collection"
+	reasonUndecodable       = "undecodable"
+)
+
+var documentTableName = regexp.MustCompile(`^documents_(\d+)$`)
+
+// CollectionNames resolves a data table's collection id to the database and
+// collection it holds, as they were at the position being decoded.
+type CollectionNames interface {
+	Name(id int64) (database, collection string, ok bool)
+}
+
+type documentMode struct {
+	names  CollectionNames
+	warned map[string]struct{}
+}
+
+// EnableDocuments makes the parser read DocumentDB's data tables as MongoDB
+// collections: schema is the database, table the collection, and the event
+// carries the document. A change whose image is not whole is withheld.
+func (p *Parser) EnableDocuments(names CollectionNames) {
+	p.documents = &documentMode{names: names, warned: make(map[string]struct{})}
+}
+
+// isDocumentRelation is true for every table of the document schema once the
+// mode is on, so that nothing else in it can fall through to the SQL path.
+func (p *Parser) isDocumentRelation(rel *RelationInfo) bool {
+	return p.documents != nil && rel.Namespace == documentSchema
+}
+
+type tupleColumn struct {
+	kind  byte
+	value string
+}
+
+func readTuple(buf *reader) []tupleColumn {
+	if buf.remaining() < 2 {
+		return nil
+	}
+	columns := make([]tupleColumn, int(buf.readUint16()))
+	for i := range columns {
+		columns[i].kind = buf.readByte()
+		if columns[i].kind == 't' {
+			columns[i].value = string(buf.readBytes(int(buf.readUint32())))
+		}
+	}
+	return columns
+}
+
+// documentOf renders the tuple's document column as canonical extended JSON.
+func (p *Parser) documentOf(rel *RelationInfo, tuple []tupleColumn) (string, string) {
+	index := slices.Index(rel.Columns, documentColumn)
+	if index < 0 || index >= len(tuple) || tuple[index].kind != 't' {
+		return "", reasonPartialImage
+	}
+	text, err := documentJSON(tuple[index].value)
+	if err != nil {
+		slog.Warn("documentdb: document could not be decoded", "table", rel.Name, "error", err)
+		return "", reasonUndecodable
+	}
+	return text, ""
+}
+
+// documentJSON reads what bson's text output gives: canonical extended JSON,
+// or the BSONHEX form the server falls back to.
+func documentJSON(text string) (string, error) {
+	if !strings.HasPrefix(text, bsonHexPrefix) {
+		if !json.Valid([]byte(text)) {
+			return "", errors.New("not extended JSON and not BSONHEX")
+		}
+		return text, nil
+	}
+	raw, err := hex.DecodeString(strings.TrimPrefix(text, bsonHexPrefix))
+	if err != nil {
+		return "", fmt.Errorf("BSONHEX: %w", err)
+	}
+	out, err := bson.MarshalExtJSON(bson.Raw(raw), true, false)
+	if err != nil {
+		return "", fmt.Errorf("bson: %w", err)
+	}
+	return string(out), nil
+}
+
+// withhold counts a change that is not published, and says so once per table
+// and reason.
+func (p *Parser) withhold(reason string, rel *RelationInfo) {
+	metrics.DocumentEventsWithheld.WithLabelValues(reason).Inc()
+	key := reason + "/" + rel.Name
+	if _, seen := p.documents.warned[key]; seen {
+		return
+	}
+	p.documents.warned[key] = struct{}{}
+	slog.Warn("documentdb: change not published", "reason", reason, "table", rel.Name,
+		"hint", "a collection must have REPLICA IDENTITY FULL for its updates and deletes to be judged")
+}
+
+// collectionOf names the collection a data table holds; false for every table
+// of the schema that is not one (retry_<id>, a reshard copy, anything else).
+func (p *Parser) collectionOf(rel *RelationInfo) (database, collection string, ok bool) {
+	match := documentTableName.FindStringSubmatch(rel.Name)
+	if match == nil {
+		return "", "", false
+	}
+	id, err := strconv.ParseInt(match[1], 10, 64)
+	if err != nil {
+		return "", "", false
+	}
+	database, collection, ok = p.documents.names.Name(id)
+	if !ok {
+		p.withhold(reasonUnknownCollection, rel)
+	}
+	return database, collection, ok
+}
+
+func (p *Parser) documentEvent(kind cdc.EventType, op, database, collection, data, lsn string) *cdc.Event {
+	event := cdc.NewEvent(kind, database, collection, data, op, lsn)
+	event.KeyColumns = []string{documentKey}
+	return &event
+}
+
+func (p *Parser) parseDocumentInsert(buf *reader, rel *RelationInfo, lsn string) *cdc.Event {
+	database, collection, ok := p.collectionOf(rel)
+	if !ok {
+		return nil
+	}
+	buf.readByte() // tuple type
+	data, reason := p.documentOf(rel, readTuple(buf))
+	if reason != "" {
+		p.withhold(reason, rel)
+		return nil
+	}
+	return p.documentEvent(cdc.Insert, "INSERT", database, collection, data, lsn)
+}
+
+func (p *Parser) parseDocumentUpdate(buf *reader, rel *RelationInfo, lsn string) *cdc.Event {
+	database, collection, ok := p.collectionOf(rel)
+	if !ok {
+		return nil
+	}
+	var oldTuple, newTuple []tupleColumn
+	oldType := byte(0)
+	tupleType := buf.readByte()
+	if tupleType == 'K' || tupleType == 'O' {
+		oldType, oldTuple = tupleType, readTuple(buf)
+		tupleType = buf.readByte()
+	}
+	if tupleType == 'N' {
+		newTuple = readTuple(buf)
+	}
+	if oldType != 'O' {
+		p.withhold(reasonPartialImage, rel)
+		return nil
+	}
+	oldData, reason := p.documentOf(rel, oldTuple)
+	if reason == "" {
+		var newData string
+		if newData, reason = p.documentOf(rel, newTuple); reason == "" {
+			return p.documentEvent(cdc.Update, "UPDATE", database, collection,
+				`{"old":`+oldData+`, "new":`+newData+`}`, lsn)
+		}
+	}
+	p.withhold(reason, rel)
+	return nil
+}
+
+func (p *Parser) parseDocumentDelete(buf *reader, rel *RelationInfo, lsn string) *cdc.Event {
+	database, collection, ok := p.collectionOf(rel)
+	if !ok {
+		return nil
+	}
+	if buf.remaining() == 0 || buf.readByte() != 'O' {
+		p.withhold(reasonPartialImage, rel)
+		return nil
+	}
+	data, reason := p.documentOf(rel, readTuple(buf))
+	if reason != "" {
+		p.withhold(reason, rel)
+		return nil
+	}
+	return p.documentEvent(cdc.Delete, "DELETE", database, collection, data, lsn)
+}

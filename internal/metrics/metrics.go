@@ -32,6 +32,14 @@ var (
 		[]string{"type"},
 	)
 
+	DocumentEventsWithheld = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "cdc_documentdb_events_withheld_total",
+			Help: "DocumentDB changes not published because their image was partial, undecodable or of an unnamed collection, by reason",
+		},
+		[]string{"reason"},
+	)
+
 	NATSErrors = promauto.NewCounter(
 		prometheus.CounterOpts{
 			Name: "cdc_nats_errors_total",
