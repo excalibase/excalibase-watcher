@@ -242,3 +242,23 @@ func TestTheStartUpCheckEndsOnASilentServer(t *testing.T) {
 		return verifyServer(cfg, "app", nil)
 	})
 }
+
+func TestTheStartUpCheckReadsTheSettingsAndGrantsTheCanalConfigPointsAt(t *testing.T) {
+	answers := goodAnswers(t)
+	answers["SHOW GRANTS FOR CURRENT_USER()"] = textRow(t, "GRANT SELECT, REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO `cdc`@`%`")
+	cfg := &canal.Config{Addr: serveFake(t, &fakeMySQL{answers: answers}), User: fakeUser, Password: fakePass}
+
+	if err := verifyServer(cfg, "shop", nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTheStartUpCheckRefusesALoginWithoutGrants(t *testing.T) {
+	answers := goodAnswers(t)
+	answers["SHOW GRANTS FOR CURRENT_USER()"] = textRow(t, "GRANT USAGE ON *.* TO `cdc`@`%`")
+	cfg := &canal.Config{Addr: serveFake(t, &fakeMySQL{answers: answers}), User: fakeUser, Password: fakePass}
+
+	if err := verifyServer(cfg, "shop", nil); !errors.Is(err, ErrServerNotReady) {
+		t.Fatalf("err = %v", err)
+	}
+}
