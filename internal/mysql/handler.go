@@ -74,9 +74,22 @@ func (h *eventHandler) halt(reason error) {
 	h.halted.CompareAndSwap(nil, &reason)
 }
 
+// errColumnCountMismatch is a row whose width differs from the table the
+// watcher knows: the table changed since the event was written (a resume or a
+// lag across ADD or DROP COLUMN), so a missing value is unknown, not NULL, and
+// a shifted one would sit under the wrong column name.
+var errColumnCountMismatch = errors.New("mysql row has a different number of columns than the table; " +
+	"the table changed since the event was written, so it cannot be published safely (reset the offset to re-snapshot)")
+
 func (h *eventHandler) OnRow(e *canal.RowsEvent) error {
 	if reason := h.halted.Load(); reason != nil {
 		return *reason
+	}
+	for _, row := range e.Rows {
+		if len(row) != len(e.Table.Columns) {
+			return fmt.Errorf("%w: %s.%s has %d columns, the row has %d",
+				errColumnCountMismatch, e.Table.Schema, e.Table.Name, len(e.Table.Columns), len(row))
+		}
 	}
 	image := func(i int) string { return rowToJSON(e.Table, e.Rows[i], skippedAt(e, i)) }
 	switch e.Action {

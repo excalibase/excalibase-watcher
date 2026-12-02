@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/excalibase/watcher-go/internal/cdc"
 	"github.com/go-mysql-org/go-mysql/canal"
@@ -87,6 +88,66 @@ func TestAHaltedHandlerPublishesNothingMore(t *testing.T) {
 	select {
 	case event := <-ch:
 		t.Fatalf("published after the halt: %+v", event)
+	default:
+	}
+}
+
+// A table that changed since the event was written: the value is unknown or
+// shifted, and writing null (or the neighbour's value) under a column name
+// would mislead a consumer judging a row rule.
+func TestARowOfAnotherWidthThanTheTableIsRefused(t *testing.T) {
+	h, ch := newHandler(t, "")
+	mustDo(t, h.OnGTID(nil, txnGTID(1)))
+
+	err := h.OnRow(ownedRowsEvent(canal.InsertAction, nil, []interface{}{1, "a"}))
+
+	if !errors.Is(err, errColumnCountMismatch) {
+		t.Fatalf("err = %v, want errColumnCountMismatch", err)
+	}
+	select {
+	case event := <-ch:
+		t.Fatalf("published a row of the wrong width: %+v", event)
+	default:
+	}
+}
+
+// The guard may fire again while the first report is unread, and again after
+// the listener stopped: neither may block, and rows stay refused.
+func TestDriftHaltsTheHandlerAndReportsOnceWithoutBlocking(t *testing.T) {
+	h, _ := newHandler(t, "")
+	mustDo(t, h.OnGTID(nil, txnGTID(1)))
+	l := &Listener{handler: h, failed: make(chan error, 1)}
+	l.running.Store(true)
+	drift := errors.New("binlog_row_image is MINIMAL")
+
+	done := make(chan struct{})
+	go func() {
+		l.haltOnDrift(drift)
+		l.haltOnDrift(drift)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a second report blocked")
+	}
+
+	if got := <-l.failed; !errors.Is(got, drift) {
+		t.Fatalf("reported %v", got)
+	}
+	if err := h.OnRow(ownedRowsEvent(canal.InsertAction, nil, []interface{}{1, "a", "b"})); !errors.Is(err, drift) {
+		t.Fatalf("a row after the drift: %v", err)
+	}
+}
+
+func TestDriftAfterStopIsNotReported(t *testing.T) {
+	l := &Listener{handler: &eventHandler{}, failed: make(chan error, 1)}
+
+	l.haltOnDrift(errors.New("late tick"))
+
+	select {
+	case err := <-l.failed:
+		t.Fatalf("reported after stop: %v", err)
 	default:
 	}
 }

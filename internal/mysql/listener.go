@@ -160,6 +160,9 @@ func (l *Listener) fail(err error) {
 
 // haltOnDrift stops publishing at once and tells the watcher to exit.
 func (l *Listener) haltOnDrift(err error) {
+	if !l.running.Load() {
+		return
+	}
 	slog.Error("mysql: the server's binlog settings changed, refusing to publish", "error", err)
 	l.handler.halt(err)
 	l.fail(err)
@@ -358,7 +361,7 @@ func rowToJSON(table *schema.Table, row []interface{}, skipped []int) string {
 		sb.WriteString(jsonutil.EscapeString(col.Name))
 		sb.WriteString(`":`)
 
-		if i < len(row) && row[i] != nil {
+		if row[i] != nil {
 			appendValue(&sb, row[i], col.Type)
 		} else {
 			sb.WriteString("null")
