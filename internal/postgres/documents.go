@@ -67,7 +67,7 @@ func (p *Parser) isDocumentRelation(rel *RelationInfo) bool {
 
 // withholdOutsideDocuments counts a change to a table that is no collection.
 func (p *Parser) withholdOutsideDocuments(rel *RelationInfo, reason string) {
-	if rel.Name == slotOwnersTable {
+	if rel.Name == slotOwnersRelation && rel.Namespace == slotOwnersSchema {
 		return // the watcher's own bookkeeping
 	}
 	if reason != reasonTruncate && rel.Namespace != documentSchema {

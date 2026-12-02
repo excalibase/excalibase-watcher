@@ -12,16 +12,33 @@ import (
 // slotOwnersTable records which watcher owns which replication slot. Every
 // watcher upserts its row at startup, heartbeats it while running and marks
 // released_at on graceful shutdown. Slot cleanup reads it to tell a slot whose
-// owner is merely reconnecting from one nobody will ever resume.
-const slotOwnersTable = "excalibase_cdc_slot_owners"
+// owner is merely reconnecting from one nobody will ever resume. It is named
+// by its schema, so a role that may not create tables (the DocumentDB
+// watcher's) finds the one provisioning made, whatever its search_path.
+const (
+	slotOwnersSchema   = "excalibase_cdc"
+	slotOwnersRelation = "excalibase_cdc_slot_owners"
+	slotOwnersTable    = slotOwnersSchema + "." + slotOwnersRelation
+)
 
+// slotOwnersDDL creates only what is missing: an existing table needs no
+// CREATE privilege, an existing schema none on the database.
 const slotOwnersDDL = `
-CREATE TABLE IF NOT EXISTS ` + slotOwnersTable + ` (
-	slot_name    text PRIMARY KEY,
-	owner_id     text NOT NULL,
-	heartbeat_at timestamptz NOT NULL DEFAULT now(),
-	released_at  timestamptz
-)`
+DO $registry$
+BEGIN
+	IF to_regclass('` + slotOwnersTable + `') IS NULL THEN
+		IF to_regnamespace('` + slotOwnersSchema + `') IS NULL THEN
+			CREATE SCHEMA ` + slotOwnersSchema + `;
+		END IF;
+		CREATE TABLE IF NOT EXISTS ` + slotOwnersTable + ` (
+			slot_name    text PRIMARY KEY,
+			owner_id     text NOT NULL,
+			heartbeat_at timestamptz NOT NULL DEFAULT now(),
+			released_at  timestamptz
+		);
+	END IF;
+END
+$registry$`
 
 const registerSQL = `
 INSERT INTO ` + slotOwnersTable + ` (slot_name, owner_id, heartbeat_at, released_at)

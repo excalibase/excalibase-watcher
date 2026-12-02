@@ -130,7 +130,7 @@ func TestRegistryHeartbeatIsNotPublishedAsEvent(t *testing.T) {
 	for {
 		select {
 		case e := <-ch:
-			if e.Table == slotOwnersTable {
+			if e.Table == slotOwnersRelation {
 				t.Fatalf("registry heartbeat leaked as %s event", e.Type)
 			}
 		case <-deadline:
