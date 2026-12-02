@@ -7,7 +7,7 @@ import (
 )
 
 func goodSettings() serverSettings {
-	return serverSettings{LogBin: "1", BinlogFormat: "ROW", RowImage: "FULL", GTIDMode: "ON", EnforceGTID: "ON", RowValueOptions: ""}
+	return serverSettings{LogBin: "1", BinlogFormat: "ROW", RowImage: "FULL", GTIDMode: "ON", EnforceGTID: "ON", RowValueOptions: "", ShowGIPK: "ON"}
 }
 
 var replicationGrants = []string{
@@ -33,6 +33,7 @@ func TestCheckServerNamesEverySettingThatIsWrong(t *testing.T) {
 		"no consistency": {func(s *serverSettings) { s.EnforceGTID = "OFF" }, "enforce_gtid_consistency"},
 		"warn only":      {func(s *serverSettings) { s.EnforceGTID = "WARN" }, "enforce_gtid_consistency"},
 		"partial json":   {func(s *serverSettings) { s.RowValueOptions = "PARTIAL_JSON" }, "binlog_row_value_options"},
+		"hidden gipk":    {func(s *serverSettings) { s.ShowGIPK = "OFF" }, "show_gipk_in_create_table_and_information_schema"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -97,5 +98,25 @@ func TestCheckServerGrantShapes(t *testing.T) {
 				t.Fatalf("ok = %v, err = %v", tc.ok, err)
 			}
 		})
+	}
+}
+
+// A server older than 8.0.30, or MariaDB, has no generated invisible primary
+// keys to hide, so the missing variable is nothing to refuse.
+func TestCheckServerAcceptsAServerWithoutTheGIPKVariable(t *testing.T) {
+	settings := goodSettings()
+	settings.ShowGIPK = gipkNotApplicable
+
+	if err := checkServer(settings, replicationGrants, "shop", nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The server answers a boolean variable as 1 or 0 on a plain SELECT.
+func TestSwitchValuesAreReadAsOnAndOff(t *testing.T) {
+	for given, want := range map[string]string{"1": "ON", "0": "OFF", "ON": "ON", "off": "off"} {
+		if got := onOff(given); got != want {
+			t.Errorf("onOff(%q) = %q, want %q", given, got, want)
+		}
 	}
 }

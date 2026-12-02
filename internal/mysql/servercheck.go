@@ -21,7 +21,15 @@ type serverSettings struct {
 	// RowValueOptions must be empty: PARTIAL_JSON makes an update carry a diff
 	// of a JSON column instead of its value.
 	RowValueOptions string
+	// ShowGIPK is show_gipk_in_create_table_and_information_schema, or
+	// gipkNotApplicable on a server that has no such variable (before 8.0.30).
+	// OFF hides a generated invisible primary key from the table's columns
+	// while the binlog still carries it, so every row of such a table would
+	// look one column too wide.
+	ShowGIPK string
 }
+
+const gipkNotApplicable = "n/a"
 
 const settingsQuery = "SELECT @@GLOBAL.log_bin, @@GLOBAL.binlog_format, @@GLOBAL.binlog_row_image, " +
 	"@@GLOBAL.gtid_mode, @@GLOBAL.enforce_gtid_consistency, @@GLOBAL.binlog_row_value_options"
@@ -41,6 +49,9 @@ func settingsProblems(s serverSettings) []string {
 	want("gtid_mode", s.GTIDMode, "ON")
 	want("enforce_gtid_consistency", s.EnforceGTID, "ON")
 	want("binlog_row_value_options", s.RowValueOptions, "")
+	if s.ShowGIPK != gipkNotApplicable {
+		want("show_gipk_in_create_table_and_information_schema", s.ShowGIPK, "ON")
+	}
 	return problems
 }
 

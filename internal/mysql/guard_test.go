@@ -37,7 +37,7 @@ func TestGuardStopsStreamingTheMomentASettingDrifts(t *testing.T) {
 	}
 	stopped := make(chan error, 1)
 
-	go watchSettings(context.Background(), time.Millisecond, read, func(err error) { stopped <- err })
+	go watchSettings(context.Background(), time.Millisecond, time.Second, read, func(err error) { stopped <- err })
 
 	select {
 	case err := <-stopped:
@@ -55,7 +55,7 @@ func TestGuardStopsStreamingWhenTheServerCannotBeAsked(t *testing.T) {
 	read := func() (serverSettings, error) { return serverSettings{}, errors.New("connection refused") }
 	stopped := make(chan error, 1)
 
-	go watchSettings(context.Background(), time.Millisecond, read, func(err error) { stopped <- err })
+	go watchSettings(context.Background(), time.Millisecond, time.Second, read, func(err error) { stopped <- err })
 
 	select {
 	case err := <-stopped:
@@ -73,7 +73,7 @@ func TestGuardEndsQuietlyWhenTheListenerStops(t *testing.T) {
 	done := make(chan struct{})
 
 	go func() {
-		watchSettings(ctx, time.Millisecond, read, func(error) { t.Error("stopped streaming for no reason") })
+		watchSettings(ctx, time.Millisecond, time.Second, read, func(error) { t.Error("stopped streaming for no reason") })
 		close(done)
 	}()
 	cancel()
@@ -82,5 +82,28 @@ func TestGuardEndsQuietlyWhenTheListenerStops(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the guard outlived the listener")
+	}
+}
+
+// A server that accepts the connection and never answers must not hang the
+// guard: a read that outlasts its limit counts as unreadable.
+func TestGuardStopsStreamingWhenTheServerNeverAnswers(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+	read := func() (serverSettings, error) {
+		<-release
+		return goodSettings(), nil
+	}
+	stopped := make(chan error, 1)
+
+	go watchSettings(context.Background(), time.Millisecond, 50*time.Millisecond, read, func(err error) { stopped <- err })
+
+	select {
+	case err := <-stopped:
+		if !errors.Is(err, ErrServerNotReady) {
+			t.Fatalf("err = %v, want ErrServerNotReady", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a hung read never stopped streaming")
 	}
 }

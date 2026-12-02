@@ -127,7 +127,7 @@ func (l *Listener) Start(ctx context.Context) error {
 	l.wg.Add(1)
 	go func() {
 		defer l.wg.Done()
-		watchSettings(ctx, guardInterval, func() (serverSettings, error) { return readSettings(c) }, l.haltOnDrift)
+		watchSettings(ctx, guardInterval, guardReadTimeout, func() (serverSettings, error) { return readSettings(c) }, l.haltOnDrift)
 	}()
 
 	l.wg.Add(1)
