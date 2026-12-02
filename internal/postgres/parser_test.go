@@ -644,13 +644,13 @@ func TestInvalidJSONFallsBackToString(t *testing.T) {
 
 func TestSlotOwnerRegistryTableIsNeverEmitted(t *testing.T) {
 	p := NewParser(nil, false, nil)
-	p.Parse(buildRelationMsg(9, "public", slotOwnersTable, []testCol{{"slot_name", 25}}), "0/1")
+	p.Parse(buildRelationMsg(9, slotOwnersSchema, slotOwnersRelation, []testCol{{"slot_name", 25}}), "0/1")
 
 	if event := p.Parse(buildInsertMsg(9, []testTupleVal{{'t', "cdc_slot"}}), "0/2"); event != nil {
-		t.Errorf("INSERT on %s emitted %v", slotOwnersTable, event.Type)
+		t.Errorf("INSERT on %s emitted %v", slotOwnersRelation, event.Type)
 	}
 	if event := p.Parse(buildUpdateMsg(9, nil, []testTupleVal{{'t', "cdc_slot"}}), "0/3"); event != nil {
-		t.Errorf("UPDATE on %s emitted %v", slotOwnersTable, event.Type)
+		t.Errorf("UPDATE on %s emitted %v", slotOwnersRelation, event.Type)
 	}
 }
 
