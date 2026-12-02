@@ -204,14 +204,35 @@ func TestAnUndecodableDocumentIsRefusedNotPublishedAsText(t *testing.T) {
 	}
 }
 
-func TestTablesOutsideTheDocumentSchemaKeepTheirOwnPath(t *testing.T) {
+// A table outside the document schema is never published as a row: its schema
+// would be read by the engine as a MongoDB database.
+func TestTablesOutsideTheDocumentSchemaAreDroppedAndCounted(t *testing.T) {
 	parser := documentParser(t)
 	parser.Parse(buildRelationMsg(11, "public", "notes", []testCol{{"id", 23}}), "0/1")
+	before := withheld("outside_documents")
 
-	event := parser.Parse(buildInsertMsg(11, []testTupleVal{{'t', "5"}}), "0/2")
+	insert := parser.Parse(buildInsertMsg(11, []testTupleVal{{'t', "5"}}), "0/2")
+	update := parser.Parse(buildUpdateMsg(11, nil, []testTupleVal{{'t', "5"}}), "0/3")
+	remove := parser.Parse(buildDeleteMsgWithTuple(11, 'O', []testTupleVal{{'t', "5"}}), "0/4")
+	truncate := parser.Parse(buildTruncateMsg(0, 11), "0/5")
 
-	if event == nil || event.Schema != "public" || event.Data != `{"id":5}` {
-		t.Fatalf("event = %+v", event)
+	if insert != nil || update != nil || remove != nil || truncate != nil {
+		t.Fatalf("published: %+v %+v %+v %+v", insert, update, remove, truncate)
+	}
+	if got := withheld("outside_documents") - before; got != 3 {
+		t.Fatalf("outside_documents moved by %v, want 3", got)
+	}
+}
+
+func TestADocumentTableThatHoldsNoCollectionIsCounted(t *testing.T) {
+	parser := documentParser(t)
+	parser.Parse(buildRelationMsg(12, documentSchema, "retry_5", []testCol{{"shard_key_value", 20}, {"object_id", bsonTypeOID}, {"document", bsonTypeOID}}), "0/1")
+	before := withheld("not_a_collection")
+
+	parser.Parse(buildInsertMsg(12, documentTuple(t, bson.D{{Key: "_id", Value: "a1"}})), "0/2")
+
+	if got := withheld("not_a_collection") - before; got != 1 {
+		t.Fatalf("not_a_collection moved by %v, want 1", got)
 	}
 }
 
@@ -223,5 +244,30 @@ func TestAKeyOnlyImageWithNoDocumentColumnIsWithheldToo(t *testing.T) {
 
 	if event != nil || withheld("partial_image")-before != 1 {
 		t.Fatalf("event = %+v, counter moved by %v", event, withheld("partial_image")-before)
+	}
+}
+
+// Whatever shape the server prints a document in, it leaves as canonical
+// extended JSON, so the engine reads one form; a bare value is no document.
+func TestADocumentInRelaxedJsonLeavesAsCanonical(t *testing.T) {
+	parser := documentParser(t)
+	text := `{ "_id" : "a1", "total" : 10 }`
+
+	event := parser.Parse(buildInsertMsg(relationID, []testTupleVal{{'t', "1"}, {'t', text}, {'t', text}}), "0/2")
+
+	total, _ := decodedData(t, event)["total"].(map[string]any)
+	if total["$numberInt"] != "10" {
+		t.Fatalf("total = %v, want canonical", decodedData(t, event)["total"])
+	}
+}
+
+func TestABareValueIsNotADocument(t *testing.T) {
+	parser := documentParser(t)
+	before := withheld("undecodable")
+
+	event := parser.Parse(buildInsertMsg(relationID, []testTupleVal{{'t', "1"}, {'t', "123"}, {'t', "123"}}), "0/2")
+
+	if event != nil || withheld("undecodable")-before != 1 {
+		t.Fatalf("event = %+v", event)
 	}
 }

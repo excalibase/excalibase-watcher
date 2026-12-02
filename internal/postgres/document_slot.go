@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"strings"
 
 	"github.com/excalibase/watcher-go/internal/config"
@@ -22,7 +23,9 @@ func (l *Listener) documentMode() bool {
 // startDocumentNames settles the slot and the name map together: an existing
 // slot resumes from its saved map and nothing else; a new slot is created with
 // an exported snapshot, and the catalog is read in that snapshot, so the map
-// is exactly what the slot's first change follows.
+// is exactly what the slot's first change follows. A slot this start created
+// is dropped again when the map cannot be had, so a passing failure never
+// leaves a slot with no map behind.
 func (l *Listener) startDocumentNames(ctx context.Context, db *pgx.Conn) error {
 	if l.nameStore == nil {
 		return fmt.Errorf("documentdb: no name store; the watcher needs NATS JetStream for the collection-name map")
@@ -34,14 +37,46 @@ func (l *Listener) startDocumentNames(ctx context.Context, db *pgx.Conn) error {
 	if !exists && !l.cfg.CreateSlot {
 		return fmt.Errorf("documentdb: replication slot %q does not exist and create_slot is off", l.cfg.SlotName)
 	}
-	names, err := StartNames(exists, l.nameStore, func() (map[int64]CollectionName, pglogrepl.LSN, error) {
-		return l.createSlotWithCatalog(ctx)
-	})
+	names, err := StartNames(exists, l.nameStore,
+		func() (pglogrepl.LSN, error) {
+			stats, err := querySlotStats(ctx, db, l.cfg.SlotName)
+			return pglogrepl.LSN(stats.ConfirmedFlushLSN), err
+		},
+		func() (map[int64]CollectionName, pglogrepl.LSN, error) {
+			return l.createSlotWithCatalog(ctx)
+		})
 	if err != nil {
+		if !exists {
+			l.dropNewSlot(ctx, db)
+		}
 		return err
 	}
 	l.names = names
 	l.parser.EnableDocuments(names)
+	return nil
+}
+
+// dropNewSlot removes the slot this start created, best effort.
+func (l *Listener) dropNewSlot(ctx context.Context, db *pgx.Conn) {
+	if _, err := db.Exec(ctx, "SELECT pg_drop_replication_slot($1) FROM pg_replication_slots WHERE slot_name = $1", l.cfg.SlotName); err != nil {
+		slog.Error("documentdb: could not drop the slot created for a start that failed; drop it by hand", "slot", l.cfg.SlotName, "error", err)
+	}
+}
+
+// recreateDocumentSlot replaces an unusable slot with a new one whose map is
+// read in its own snapshot, so no name is carried over from the old position.
+func (l *Listener) recreateDocumentSlot(ctx context.Context) error {
+	if _, err := l.maintenance.Exec(ctx, "SELECT pg_drop_replication_slot($1) FROM pg_replication_slots WHERE slot_name = $1", l.cfg.SlotName); err != nil {
+		return fmt.Errorf("dropping invalidated slot: %w", err)
+	}
+	known, point, err := l.createSlotWithCatalog(ctx)
+	if err != nil {
+		return err
+	}
+	if err := l.nameStore.Save(StateOf(point, known)); err != nil {
+		return fmt.Errorf("saving the collection-name map: %w", err)
+	}
+	l.names.Reset(point, known)
 	return nil
 }
 
@@ -104,15 +139,41 @@ func quoteLiteral(text string) string {
 }
 
 // saveNames writes the map as of flush before flush is confirmed: a restart
-// then finds a map at least as new as the slot. A failed save keeps the
-// confirmation back.
-func (l *Listener) saveNames(flush pglogrepl.LSN) error {
+// then finds a map at least as new as the slot, with the changes between the
+// slot's on-disk position and flush so it can be put back exactly. A failed
+// save keeps the confirmation back.
+func (l *Listener) saveNames(ctx context.Context, flush pglogrepl.LSN) error {
 	if l.names == nil || flush == 0 || !l.names.PendingAt(flush) {
 		return nil
 	}
-	if err := l.nameStore.Save(StateOf(flush, l.names.MapAt(flush))); err != nil {
+	keep := pglogrepl.LSN(0)
+	queryCtx, cancel := context.WithTimeout(ctx, maintenanceQueryTimeout)
+	defer cancel()
+	if stats, err := querySlotStats(queryCtx, l.maintenance, l.cfg.SlotName); err == nil {
+		keep = pglogrepl.LSN(stats.RestartLSN)
+	} else {
+		slog.Warn("documentdb: could not read the slot's position; the saved map keeps its history", "error", err)
+	}
+	state := l.names.StateAt(flush, keep)
+	if err := l.nameStore.Save(state); err != nil {
 		return fmt.Errorf("saving the collection-name map: %w", err)
 	}
-	l.names.Compact(flush)
+	l.names.Saved(state, flush)
+	return nil
+}
+
+// rewindNames puts the map back to the slot's confirmed position at the start
+// of every streaming session: what the slot sends again is named as it was.
+func (l *Listener) rewindNames(ctx context.Context) error {
+	if l.names == nil {
+		return nil
+	}
+	queryCtx, cancel := context.WithTimeout(ctx, maintenanceQueryTimeout)
+	defer cancel()
+	stats, err := querySlotStats(queryCtx, l.maintenance, l.cfg.SlotName)
+	if err != nil {
+		return fmt.Errorf("documentdb: reading the slot's confirmed position: %w", err)
+	}
+	l.names.Rewind(pglogrepl.LSN(stats.ConfirmedFlushLSN))
 	return nil
 }

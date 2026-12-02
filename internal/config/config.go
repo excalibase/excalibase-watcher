@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"regexp"
@@ -233,6 +234,10 @@ func validatePostgresMode(pg PostgresConfig) error {
 	case ModeDocumentDB:
 	default:
 		return fmt.Errorf("postgres: unknown mode %q (use %q or leave it empty)", pg.Mode, ModeDocumentDB)
+	}
+	if pg.CreatePublication || pg.CaptureDDL || (pg.SnapshotMode != "" && pg.SnapshotMode != "none") {
+		return errors.New("postgres: documentdb mode needs create_publication off, capture_ddl off and snapshot_mode none: " +
+			"the publication is provisioned, and no table outside the collections may be read")
 	}
 	if !bucketName.MatchString(pg.NamesBucket) {
 		return fmt.Errorf("postgres: invalid names_bucket %q: use letters, digits, - and _", pg.NamesBucket)

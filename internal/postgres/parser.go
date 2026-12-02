@@ -217,7 +217,7 @@ func (p *Parser) parseInsert(buf *reader, lsn string) *cdc.Event {
 		return nil
 	}
 
-	if p.isDocumentRelation(rel) {
+	if p.documents != nil {
 		return p.parseDocumentInsert(buf, rel, lsn)
 	}
 
@@ -247,7 +247,7 @@ func (p *Parser) parseUpdate(buf *reader, lsn string) *cdc.Event {
 		slog.Warn(unknownRelationMsg, "id", relID)
 		return nil
 	}
-	if p.isDocumentRelation(rel) {
+	if p.documents != nil {
 		return p.parseDocumentUpdate(buf, rel, lsn)
 	}
 	if !p.passesFilter(rel.Name) {
@@ -293,7 +293,7 @@ func (p *Parser) parseDelete(buf *reader, lsn string) *cdc.Event {
 		slog.Warn(unknownRelationMsg, "id", relID)
 		return nil
 	}
-	if p.isDocumentRelation(rel) {
+	if p.documents != nil {
 		return p.parseDocumentDelete(buf, rel, lsn)
 	}
 	if !p.passesFilter(rel.Name) {
@@ -323,8 +323,12 @@ func (p *Parser) parseTruncate(buf *reader, lsn string) *cdc.Event {
 		if rel == nil {
 			continue
 		}
-		if p.isDocumentRelation(rel) || !p.passesFilter(rel.Name) {
-			continue // a mass delete has no row images to judge; the engine drops it too
+		if p.documents != nil {
+			p.withholdOutsideDocuments(rel, reasonTruncate)
+			continue // a mass delete has no row images to judge
+		}
+		if !p.passesFilter(rel.Name) {
+			continue
 		}
 
 		var sb strings.Builder

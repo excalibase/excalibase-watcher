@@ -2,8 +2,6 @@ package postgres
 
 import (
 	"encoding/hex"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"log/slog"
 	"regexp"
@@ -33,6 +31,10 @@ const (
 	reasonPartialImage      = "partial_image"
 	reasonUnknownCollection = "unknown_collection"
 	reasonUndecodable       = "undecodable"
+	reasonOutsideDocuments  = "outside_documents"
+	reasonNotACollection    = "not_a_collection"
+	reasonTruncate          = "truncate"
+	reasonCatalogRow        = "catalog_row_unreadable"
 )
 
 var documentTableName = regexp.MustCompile(`^documents_(\d+)$`)
@@ -56,10 +58,22 @@ func (p *Parser) EnableDocuments(names *NameMap) {
 	p.documents = &documentMode{names: names, warned: make(map[string]struct{})}
 }
 
-// isDocumentRelation is true for every table of the document schema once the
-// mode is on, so that nothing else in it can fall through to the SQL path.
+// isDocumentRelation is true for the tables document mode reads: the document
+// schema and the catalog. Every other table is dropped and counted, never
+// published as a row: its schema would be read as a MongoDB database.
 func (p *Parser) isDocumentRelation(rel *RelationInfo) bool {
-	return p.documents != nil && (rel.Namespace == documentSchema || isCatalog(rel))
+	return rel.Namespace == documentSchema || isCatalog(rel)
+}
+
+// withholdOutsideDocuments counts a change to a table that is no collection.
+func (p *Parser) withholdOutsideDocuments(rel *RelationInfo, reason string) {
+	if rel.Name == slotOwnersTable {
+		return // the watcher's own bookkeeping
+	}
+	if reason != reasonTruncate && rel.Namespace != documentSchema {
+		reason = reasonOutsideDocuments
+	}
+	p.withhold(reason, rel)
 }
 
 func isCatalog(rel *RelationInfo) bool {
@@ -91,9 +105,11 @@ func (rel *RelationInfo) catalogRow(tuple []tupleColumn) (database, collection s
 func (p *Parser) followCatalogInsert(buf *reader, rel *RelationInfo) {
 	buf.readByte() // tuple type
 	database, collection, id, hasID := rel.catalogRow(readTuple(buf))
-	if hasID && database != "" && collection != "" {
-		p.documents.names.Set(p.txnFinalLSN, id, database, collection)
+	if !hasID || database == "" || collection == "" {
+		p.withhold(reasonCatalogRow, rel)
+		return
 	}
+	p.documents.names.Set(p.txnFinalLSN, id, database, collection)
 }
 
 // followCatalogUpdate handles a rename, which changes the catalog's key: the
@@ -165,21 +181,31 @@ func (p *Parser) documentOf(rel *RelationInfo, tuple []tupleColumn) (string, str
 // documentJSON reads what bson's text output gives: canonical extended JSON,
 // or the BSONHEX form the server falls back to.
 func documentJSON(text string) (string, error) {
-	if !strings.HasPrefix(text, bsonHexPrefix) {
-		if !json.Valid([]byte(text)) {
-			return "", errors.New("not extended JSON and not BSONHEX")
+	var raw bson.Raw
+	if strings.HasPrefix(text, bsonHexPrefix) {
+		decoded, err := hex.DecodeString(strings.TrimPrefix(text, bsonHexPrefix))
+		if err != nil {
+			return "", fmt.Errorf("BSONHEX: %w", err)
 		}
-		return text, nil
+		raw = decoded
+	} else if err := bson.UnmarshalExtJSON([]byte(text), false, &raw); err != nil {
+		return "", fmt.Errorf("extended JSON: %w", err)
 	}
-	raw, err := hex.DecodeString(strings.TrimPrefix(text, bsonHexPrefix))
-	if err != nil {
-		return "", fmt.Errorf("BSONHEX: %w", err)
-	}
-	out, err := bson.MarshalExtJSON(bson.Raw(raw), true, false)
+	out, err := bson.MarshalExtJSON(raw, true, false)
 	if err != nil {
 		return "", fmt.Errorf("bson: %w", err)
 	}
 	return string(out), nil
+}
+
+var hints = map[string]string{
+	reasonPartialImage:      "a collection must have REPLICA IDENTITY FULL for its updates and deletes to be judged",
+	reasonUnknownCollection: "the collection is not in the name map; it was created or renamed while the map could not follow",
+	reasonUndecodable:       "the document could not be decoded as BSON or extended JSON",
+	reasonOutsideDocuments:  "only the document schema and the collection catalog belong in the publication",
+	reasonNotACollection:    "a table of the document schema that holds no collection (retry or reshard copy)",
+	reasonTruncate:          "a mass delete has no row images to judge",
+	reasonCatalogRow:        "a catalog row carried no readable collection id; its collection's changes will be withheld",
 }
 
 // withhold counts a change that is not published, and says so once per table
@@ -191,8 +217,7 @@ func (p *Parser) withhold(reason string, rel *RelationInfo) {
 		return
 	}
 	p.documents.warned[key] = struct{}{}
-	slog.Warn("documentdb: change not published", "reason", reason, "table", rel.Name,
-		"hint", "a collection must have REPLICA IDENTITY FULL for its updates and deletes to be judged")
+	slog.Warn("documentdb: change not published", "reason", reason, "table", rel.Name, "hint", hints[reason])
 }
 
 // collectionOf names the collection a data table holds; false for every table
@@ -200,6 +225,7 @@ func (p *Parser) withhold(reason string, rel *RelationInfo) {
 func (p *Parser) collectionOf(rel *RelationInfo) (database, collection string, ok bool) {
 	match := documentTableName.FindStringSubmatch(rel.Name)
 	if match == nil {
+		p.withhold(reasonNotACollection, rel)
 		return "", "", false
 	}
 	id, err := strconv.ParseInt(match[1], 10, 64)
@@ -216,10 +242,15 @@ func (p *Parser) collectionOf(rel *RelationInfo) (database, collection string, o
 func (p *Parser) documentEvent(kind cdc.EventType, op, database, collection, data, lsn string) *cdc.Event {
 	event := cdc.NewEvent(kind, database, collection, data, op, lsn)
 	event.KeyColumns = []string{documentKey}
+	event.Whole = true
 	return &event
 }
 
 func (p *Parser) parseDocumentInsert(buf *reader, rel *RelationInfo, lsn string) *cdc.Event {
+	if !p.isDocumentRelation(rel) {
+		p.withholdOutsideDocuments(rel, reasonOutsideDocuments)
+		return nil
+	}
 	if isCatalog(rel) {
 		p.followCatalogInsert(buf, rel)
 		return nil
@@ -238,6 +269,10 @@ func (p *Parser) parseDocumentInsert(buf *reader, rel *RelationInfo, lsn string)
 }
 
 func (p *Parser) parseDocumentUpdate(buf *reader, rel *RelationInfo, lsn string) *cdc.Event {
+	if !p.isDocumentRelation(rel) {
+		p.withholdOutsideDocuments(rel, reasonOutsideDocuments)
+		return nil
+	}
 	if isCatalog(rel) {
 		p.followCatalogUpdate(buf, rel)
 		return nil
@@ -273,6 +308,10 @@ func (p *Parser) parseDocumentUpdate(buf *reader, rel *RelationInfo, lsn string)
 }
 
 func (p *Parser) parseDocumentDelete(buf *reader, rel *RelationInfo, lsn string) *cdc.Event {
+	if !p.isDocumentRelation(rel) {
+		p.withholdOutsideDocuments(rel, reasonOutsideDocuments)
+		return nil
+	}
 	if isCatalog(rel) {
 		p.followCatalogDelete(buf, rel)
 		return nil

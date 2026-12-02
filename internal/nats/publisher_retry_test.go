@@ -239,3 +239,28 @@ func TestOversizedKeyIsPublishedWithoutData(t *testing.T) {
 		t.Errorf("published %v, want no data, marked truncated", fields)
 	}
 }
+
+// A document is judged by every field, so one too large for the bus is not
+// published cut down to its id; its position is still acknowledged.
+func TestAnOversizedDocumentIsWithheldNotTruncated(t *testing.T) {
+	p, sent, _ := sizeLimitedPublisher(400, nats.ErrMaxPayload)
+	var acked []cdc.Event
+	p.AddOnPublished(func(e cdc.Event) { acked = append(acked, e) })
+	event := oversizedEvent()
+	event.Whole = true
+	before := testutil.ToFloat64(metrics.DocumentEventsWithheld.WithLabelValues("oversized"))
+
+	if err := p.publish(context.Background(), event); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+
+	if len(*sent) != 0 {
+		t.Fatalf("published %d messages, want none", len(*sent))
+	}
+	if len(acked) != 1 {
+		t.Errorf("the position was acknowledged %d times, want 1", len(acked))
+	}
+	if got := testutil.ToFloat64(metrics.DocumentEventsWithheld.WithLabelValues("oversized")) - before; got != 1 {
+		t.Errorf("withheld counter moved by %v, want 1", got)
+	}
+}

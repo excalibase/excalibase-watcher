@@ -338,20 +338,26 @@ func (l *Listener) recreateUnusableSlot(ctx context.Context) error {
 	if !l.cfg.CreateSlot {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, maintenanceQueryTimeout)
+	ctx, cancel := context.WithTimeout(ctx, 4*maintenanceQueryTimeout)
 	defer cancel()
 	stats, lookupErr := querySlotStats(ctx, l.maintenance, l.cfg.SlotName)
 	needsRecreating, err := slotNeedsRecreating(stats, lookupErr)
 	if err != nil || !needsRecreating {
 		return err
 	}
-	if lookupErr == nil {
-		if err := dropReplicationSlot(ctx, l.maintenance, l.cfg.SlotName); err != nil {
-			return fmt.Errorf("dropping invalidated slot: %w", err)
+	if l.documentMode() {
+		if err := l.recreateDocumentSlot(ctx); err != nil {
+			return err
 		}
-	}
-	if err := createReplicationSlotIfNotExists(ctx, l.maintenance, l.cfg.SlotName); err != nil {
-		return err
+	} else {
+		if lookupErr == nil {
+			if err := dropReplicationSlot(ctx, l.maintenance, l.cfg.SlotName); err != nil {
+				return fmt.Errorf("dropping invalidated slot: %w", err)
+			}
+		}
+		if err := createReplicationSlotIfNotExists(ctx, l.maintenance, l.cfg.SlotName); err != nil {
+			return err
+		}
 	}
 	metrics.IncSlotRecreated()
 	slog.Error("replication slot recreated at the current WAL position; changes since its last confirmed position are lost",
@@ -407,6 +413,9 @@ func (l *Listener) connectAndStream(ctx context.Context) error {
 		return err
 	}
 
+	if err := l.rewindNames(ctx); err != nil {
+		return err
+	}
 	l.ack.NewSession()
 	state := &replicationState{lastStatus: time.Now(), lastMessage: time.Now()}
 	l.parser.SetLSNProvider(func() string { return state.receivedLSN.String() })
@@ -442,7 +451,7 @@ func (l *Listener) connectAndStream(ctx context.Context) error {
 // treats it as "no progress" while still counting it as a keepalive reply.
 func (l *Listener) sendStatus(ctx context.Context, conn *pgconn.PgConn, state *replicationState) error {
 	flush := l.ack.Flush()
-	if err := l.saveNames(flush); err != nil {
+	if err := l.saveNames(ctx, flush); err != nil {
 		return err
 	}
 	err := pglogrepl.SendStandbyStatusUpdate(ctx, conn,

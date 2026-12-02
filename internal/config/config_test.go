@@ -501,7 +501,7 @@ func TestPostgresModeDefaultsToPlainAndAcceptsDocumentdb(t *testing.T) {
 	if plain.Postgres.NamesBucket != "WATCHER_PG_NAMES" || plain.Postgres.NamesReplicas != 3 {
 		t.Errorf("names bucket %q replicas %d", plain.Postgres.NamesBucket, plain.Postgres.NamesReplicas)
 	}
-	documents, err := loadPostgresYAML(t, "  enabled: true\n  mode: documentdb\n")
+	documents, err := loadPostgresYAML(t, documentYAML)
 	if err != nil || documents.Postgres.Mode != "documentdb" {
 		t.Fatalf("mode %q, err %v", documents.Postgres.Mode, err)
 	}
@@ -517,10 +517,25 @@ func TestDocumentNamesSettingsAreCheckedOnlyInDocumentMode(t *testing.T) {
 	if _, err := loadPostgresYAML(t, "  enabled: true\n  names_bucket: \"bad name!\"\n"); err != nil {
 		t.Fatalf("a plain Postgres watcher was stopped by a document setting: %v", err)
 	}
-	if _, err := loadPostgresYAML(t, "  enabled: true\n  mode: documentdb\n  names_bucket: \"bad name!\"\n"); err == nil {
+	if _, err := loadPostgresYAML(t, documentYAML+"  names_bucket: \"bad name!\"\n"); err == nil {
 		t.Fatal("a bad bucket name was accepted")
 	}
-	if _, err := loadPostgresYAML(t, "  enabled: true\n  mode: documentdb\n  names_replicas: 6\n"); err == nil {
+	if _, err := loadPostgresYAML(t, documentYAML+"  names_replicas: 6\n"); err == nil {
 		t.Fatal("names_replicas 6 was accepted")
+	}
+}
+
+const documentYAML = "  enabled: true\n  mode: documentdb\n  create_publication: false\n"
+
+// Document mode reads the provisioned publication and nothing else.
+func TestDocumentModeRefusesSettingsThatWouldReadOtherTables(t *testing.T) {
+	for _, extra := range []string{"  create_publication: true\n", "  capture_ddl: true\n", "  snapshot_mode: chunked\n"} {
+		body := "  enabled: true\n  mode: documentdb\n  create_publication: false\n" + extra
+		if _, err := loadPostgresYAML(t, body); err == nil {
+			t.Errorf("accepted %q", extra)
+		}
+	}
+	if _, err := loadPostgresYAML(t, "  enabled: true\n  mode: documentdb\n"); err == nil {
+		t.Error("accepted the default create_publication, which would publish every table")
 	}
 }

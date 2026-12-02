@@ -4,6 +4,7 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -151,5 +152,46 @@ func TestDocumentModeNamesReplayedChangesByTheirOwnTime(t *testing.T) {
 	second := drainUntilType(t, ch, cdc.Insert, 15*time.Second)
 	if first.Table != "orders" || second.Table != "sales" {
 		t.Fatalf("replayed as %s then %s, want orders then sales", first.Table, second.Table)
+	}
+}
+
+type failingSaveStore struct{ memoryNameStore }
+
+func (failingSaveStore) Save(NamesState) error { return errors.New("kv down") }
+
+// A start that fails after creating the slot must not leave a slot with no
+// saved map, which every later start would refuse.
+func TestDocumentModeDropsTheSlotItCreatedWhenTheMapCannotBeSaved(t *testing.T) {
+	connStr, cleanup := setupPostgres(t)
+	defer cleanup()
+	ctx := context.Background()
+	admin, err := pgx.Connect(ctx, connStr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close(ctx)
+	if _, err := admin.Exec(ctx, documentFixture); err != nil {
+		t.Fatalf("fixture: %v", err)
+	}
+	cfg := makeConfig(connStr)
+	cfg.Mode = config.ModeDocumentDB
+	cfg.CreatePublication = false
+	cfg.PublicationName = "docs_pub"
+	svc := cdc.NewService()
+	defer svc.Shutdown()
+	listener, err := NewListener(cfg, svc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener.SetNameStore(&failingSaveStore{})
+
+	if err := listener.Start(ctx); err == nil {
+		listener.Stop()
+		t.Fatal("started although the map could not be saved")
+	}
+
+	var slots int
+	if err := admin.QueryRow(ctx, `SELECT count(*) FROM pg_replication_slots WHERE slot_name = 'test_slot'`).Scan(&slots); err != nil || slots != 0 {
+		t.Fatalf("slots = %d, err = %v; the slot was left behind", slots, err)
 	}
 }

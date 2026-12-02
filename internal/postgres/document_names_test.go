@@ -123,7 +123,7 @@ func neverFresh(t *testing.T) func() (map[int64]CollectionName, pglogrepl.LSN, e
 // The slot exists but its map is gone: reading the catalog now would label the
 // replayed events with today's names, so the watcher does not start.
 func TestAnExistingSlotWithoutItsSavedMapRefusesToStart(t *testing.T) {
-	_, err := StartNames(true, &memoryNameStore{}, neverFresh(t))
+	_, err := StartNames(true, &memoryNameStore{}, confirmedAt(0x20), neverFresh(t))
 
 	if !errors.Is(err, ErrNameMapLost) {
 		t.Fatalf("err = %v, want ErrNameMapLost", err)
@@ -133,7 +133,7 @@ func TestAnExistingSlotWithoutItsSavedMapRefusesToStart(t *testing.T) {
 func TestAnExistingSlotResumesFromItsSavedMap(t *testing.T) {
 	store := &memoryNameStore{state: &NamesState{LSN: "0/16", Collections: map[string]CollectionName{"5": {Database: "shop", Collection: "orders"}}}}
 
-	names, err := StartNames(true, store, neverFresh(t))
+	names, err := StartNames(true, store, confirmedAt(0x20), neverFresh(t))
 
 	if err != nil {
 		t.Fatal(err)
@@ -151,7 +151,7 @@ func TestANewSlotStartsFromTheSnapshotCatalogAndSavesItWithItsPosition(t *testin
 		return map[int64]CollectionName{5: {Database: "shop", Collection: "orders"}}, pglogrepl.LSN(0x16), nil
 	}
 
-	names, err := StartNames(false, store, fresh)
+	names, err := StartNames(false, store, confirmedAt(0), fresh)
 
 	if err != nil {
 		t.Fatal(err)
@@ -165,7 +165,7 @@ func TestANewSlotStartsFromTheSnapshotCatalogAndSavesItWithItsPosition(t *testin
 }
 
 func TestAnUnreadableSavedMapRefusesToStartToo(t *testing.T) {
-	_, err := StartNames(true, failingNameStore{}, neverFresh(t))
+	_, err := StartNames(true, failingNameStore{}, confirmedAt(0x20), neverFresh(t))
 
 	if err == nil {
 		t.Fatal("started without knowing the names")
@@ -187,11 +187,89 @@ func TestOnlyChangesAtOrBeforeTheAckedPositionAreDueToBeSaved(t *testing.T) {
 	if !names.PendingAt(pglogrepl.LSN(20)) {
 		t.Fatal("a change at the acked position was not due")
 	}
-	names.Compact(pglogrepl.LSN(20))
+	state := names.StateAt(pglogrepl.LSN(20), 0)
+	names.Saved(state, pglogrepl.LSN(20))
 	if names.PendingAt(pglogrepl.LSN(99)) {
 		t.Fatal("a saved change is still due")
 	}
 	if _, collection, _ := names.Name(1); collection != "orders" {
 		t.Fatal("compacting lost the name")
+	}
+}
+
+func confirmedAt(lsn pglogrepl.LSN) func() (pglogrepl.LSN, error) {
+	return func() (pglogrepl.LSN, error) { return lsn, nil }
+}
+
+// What the slot sends again is named as it was: a catalog change the stream
+// will deliver again is not yet in the map.
+func TestResumingPutsTheMapBackToTheSlotsConfirmedPosition(t *testing.T) {
+	names := NewNameMap()
+	names.Reset(pglogrepl.LSN(0x10), map[int64]CollectionName{5: {"shop", "orders"}})
+	names.Rename(pglogrepl.LSN(0x30), "shop", "orders", "sales")
+
+	names.Rewind(pglogrepl.LSN(0x20))
+
+	if _, collection, _ := names.Name(5); collection != "orders" {
+		t.Fatalf("collection = %q, the rename at 0x30 is still ahead of the slot", collection)
+	}
+	names.Rename(pglogrepl.LSN(0x30), "shop", "orders", "sales") // the stream sends it again
+	if _, collection, _ := names.Name(5); collection != "sales" {
+		t.Fatalf("collection = %q after the replay", collection)
+	}
+}
+
+// The saved map can be ahead of a slot that lost its last confirmation: it is
+// put back from the changes it kept.
+func TestASavedMapAheadOfTheSlotIsPutBackFromItsChanges(t *testing.T) {
+	names := NewNameMap()
+	names.Reset(pglogrepl.LSN(0x10), map[int64]CollectionName{5: {"shop", "orders"}})
+	names.Rename(pglogrepl.LSN(0x30), "shop", "orders", "sales")
+	saved := &memoryNameStore{}
+	state := names.StateAt(pglogrepl.LSN(0x40), pglogrepl.LSN(0x10))
+	_ = saved.Save(state)
+
+	resumed, err := StartNames(true, saved, confirmedAt(0x20), neverFresh(t))
+
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, collection, _ := resumed.Name(5); collection != "orders" {
+		t.Fatalf("collection = %q, want the name as of the slot's position", collection)
+	}
+}
+
+func TestASavedMapThatStartsAfterTheSlotRefusesToStart(t *testing.T) {
+	store := &memoryNameStore{state: &NamesState{LSN: "0/50", Collections: map[string]CollectionName{}}}
+
+	_, err := StartNames(true, store, confirmedAt(0x20), neverFresh(t))
+
+	if !errors.Is(err, ErrNameMapAheadOfSlot) {
+		t.Fatalf("err = %v, want ErrNameMapAheadOfSlot", err)
+	}
+}
+
+// The base of the saved map moves only to the position given (what Postgres
+// holds on disk), never past it, so a restart can always be put back.
+func TestTheSavedBaseNeverPassesTheKeptPosition(t *testing.T) {
+	names := NewNameMap()
+	names.Reset(pglogrepl.LSN(0x10), map[int64]CollectionName{5: {"shop", "orders"}})
+	names.Rename(pglogrepl.LSN(0x30), "shop", "orders", "sales")
+
+	state := names.StateAt(pglogrepl.LSN(0x40), pglogrepl.LSN(0x20))
+
+	if state.LSN != "0/20" || len(state.Changes) != 1 || state.Collections["5"].Collection != "orders" {
+		t.Fatalf("state = %+v", state)
+	}
+}
+
+func TestACatalogInsertWithoutAReadableIdIsCounted(t *testing.T) {
+	parser := catalogParser(t)
+	before := withheld("catalog_row_unreadable")
+
+	parser.Parse(buildInsertMsg(catalogRelation, []testTupleVal{{'t', "shop"}, {'t', "refunds"}, {'n', ""}, {'n', ""}, {'n', ""}}), "0/2")
+
+	if got := withheld("catalog_row_unreadable") - before; got != 1 {
+		t.Fatalf("moved by %v, want 1", got)
 	}
 }
