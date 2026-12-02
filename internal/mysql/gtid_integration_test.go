@@ -534,3 +534,19 @@ func TestASessionsMinimalImageLeavesItsSkippedColumnsOut(t *testing.T) {
 		t.Fatal("the update was never published")
 	}
 }
+
+// With the generated invisible key hidden, the table's columns are one fewer
+// than the binlog's rows: the watcher says so at start instead of stopping on
+// the first row.
+func TestStartRefusesAServerThatHidesGeneratedPrimaryKeys(t *testing.T) {
+	addr, _, cleanup := setupMySQLWithFlags(t, "--show-gipk-in-create-table-and-information-schema=OFF")
+	defer cleanup()
+	cfg := makeMySQLConfig(addr)
+	cfg.OffsetFile = filepath.Join(t.TempDir(), "o.json")
+
+	_, _, err := streamUsers(t, cfg)
+
+	if !errors.Is(err, ErrServerNotReady) || !strings.Contains(err.Error(), "show_gipk_in_create_table_and_information_schema") {
+		t.Fatalf("Start err = %v, want ErrServerNotReady naming show_gipk_in_create_table_and_information_schema", err)
+	}
+}

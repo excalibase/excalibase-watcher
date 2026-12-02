@@ -99,7 +99,7 @@ func (l *Listener) Start(ctx context.Context) error {
 	}
 	l.canal = c
 
-	if err := verifyServer(c, l.cfg.Schema, l.cfg.Tables); err != nil {
+	if err := verifyServer(canalConfig, l.cfg.Schema, l.cfg.Tables); err != nil {
 		c.Close()
 		return err
 	}
@@ -127,7 +127,7 @@ func (l *Listener) Start(ctx context.Context) error {
 	l.wg.Add(1)
 	go func() {
 		defer l.wg.Done()
-		watchSettings(ctx, guardInterval, func() (serverSettings, error) { return readSettings(c) }, l.haltOnDrift)
+		watchSettings(ctx, guardInterval, guardRead(canalConfig), l.haltOnDrift)
 	}()
 
 	l.wg.Add(1)
