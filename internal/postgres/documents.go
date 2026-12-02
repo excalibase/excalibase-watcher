@@ -131,18 +131,23 @@ func (p *Parser) followCatalogUpdate(buf *reader, rel *RelationInfo) {
 		p.documents.names.Set(p.txnFinalLSN, id, database, collection)
 	case oldCollection != "" && collection != "":
 		p.documents.names.Rename(p.txnFinalLSN, oldDatabase, oldCollection, collection)
+	default:
+		p.withhold(reasonCatalogRow, rel)
 	}
 }
 
 func (p *Parser) followCatalogDelete(buf *reader, rel *RelationInfo) {
 	if buf.remaining() == 0 {
+		p.withhold(reasonCatalogRow, rel)
 		return
 	}
 	buf.readByte() // tuple type
 	database, collection, _, _ := rel.catalogRow(readTuple(buf))
-	if database != "" && collection != "" {
-		p.documents.names.RemoveByName(p.txnFinalLSN, database, collection)
+	if database == "" || collection == "" {
+		p.withhold(reasonCatalogRow, rel)
+		return
 	}
+	p.documents.names.RemoveByName(p.txnFinalLSN, database, collection)
 }
 
 type tupleColumn struct {
@@ -205,7 +210,7 @@ var hints = map[string]string{
 	reasonOutsideDocuments:  "only the document schema and the collection catalog belong in the publication",
 	reasonNotACollection:    "a table of the document schema that holds no collection (retry or reshard copy)",
 	reasonTruncate:          "a mass delete has no row images to judge",
-	reasonCatalogRow:        "a catalog row carried no readable collection id; its collection's changes will be withheld",
+	reasonCatalogRow:        "a catalog change carried no readable id or names; the map could not follow it",
 }
 
 // withhold counts a change that is not published, and says so once per table
@@ -230,6 +235,7 @@ func (p *Parser) collectionOf(rel *RelationInfo) (database, collection string, o
 	}
 	id, err := strconv.ParseInt(match[1], 10, 64)
 	if err != nil {
+		p.withhold(reasonNotACollection, rel)
 		return "", "", false
 	}
 	database, collection, ok = p.documents.names.Name(id)

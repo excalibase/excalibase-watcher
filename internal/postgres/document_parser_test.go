@@ -271,3 +271,28 @@ func TestABareValueIsNotADocument(t *testing.T) {
 		t.Fatalf("event = %+v", event)
 	}
 }
+
+// Whole tells the publisher a document cut down to its key is useless.
+func TestADocumentEventIsMarkedWhole(t *testing.T) {
+	parser := documentParser(t)
+
+	event := parser.Parse(buildInsertMsg(relationID, documentTuple(t, bson.D{{Key: "_id", Value: "a1"}})), "0/2")
+
+	if event == nil || !event.Whole {
+		t.Fatalf("event = %+v, want it marked whole", event)
+	}
+}
+
+func TestADocumentTableWhoseIdOverflowsIsCounted(t *testing.T) {
+	parser := documentParser(t)
+	parser.Parse(buildRelationMsg(31, documentSchema, "documents_99999999999999999999", []testCol{
+		{"shard_key_value", 20}, {"object_id", bsonTypeOID}, {"document", bsonTypeOID},
+	}), "0/1")
+	before := withheld("not_a_collection")
+
+	event := parser.Parse(buildInsertMsg(31, documentTuple(t, bson.D{{Key: "_id", Value: "a1"}})), "0/2")
+
+	if event != nil || withheld("not_a_collection")-before != 1 {
+		t.Fatalf("event = %+v, counter moved by %v", event, withheld("not_a_collection")-before)
+	}
+}
