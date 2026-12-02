@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -30,6 +31,9 @@ func (l *Listener) startDocumentNames(ctx context.Context, db *pgx.Conn) error {
 	if l.nameStore == nil {
 		return fmt.Errorf("documentdb: no name store; the watcher needs NATS JetStream for the collection-name map")
 	}
+	if err := refuseDistributedCollections(ctx, db); err != nil {
+		return err
+	}
 	var exists bool
 	if err := db.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM pg_replication_slots WHERE slot_name = $1)", l.cfg.SlotName).Scan(&exists); err != nil {
 		return fmt.Errorf("checking replication slot: %w", err)
@@ -56,6 +60,31 @@ func (l *Listener) startDocumentNames(ctx context.Context, db *pgx.Conn) error {
 	return nil
 }
 
+// refuseDistributedCollections stops the start when Citus distributes a data
+// table: its rows live in shards this slot does not decode as the collection.
+// pg_dist_partition is looked up unqualified, so Citus' own in pg_catalog wins.
+func refuseDistributedCollections(ctx context.Context, db *pgx.Conn) error {
+	var hasCitus bool
+	if err := db.QueryRow(ctx, "SELECT to_regclass('pg_dist_partition') IS NOT NULL").Scan(&hasCitus); err != nil {
+		return fmt.Errorf("documentdb: looking for Citus: %w", err)
+	}
+	if !hasCitus {
+		return nil
+	}
+	var table string
+	err := db.QueryRow(ctx, `SELECT c.relname FROM pg_dist_partition p
+		JOIN pg_class c ON c.oid = p.logicalrelid
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = $1 ORDER BY c.relname LIMIT 1`, documentSchema).Scan(&table)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("documentdb: reading Citus tables: %w", err)
+	}
+	return fmt.Errorf("documentdb: %s.%s is a Citus distributed table; document mode reads single-node collections only", documentSchema, table)
+}
+
 // dropNewSlot removes the slot this start created, best effort.
 func (l *Listener) dropNewSlot(ctx context.Context, db *pgx.Conn) {
 	if _, err := db.Exec(ctx, "SELECT pg_drop_replication_slot($1) FROM pg_replication_slots WHERE slot_name = $1", l.cfg.SlotName); err != nil {
@@ -66,17 +95,37 @@ func (l *Listener) dropNewSlot(ctx context.Context, db *pgx.Conn) {
 // recreateDocumentSlot replaces an unusable slot with a new one whose map is
 // read in its own snapshot, so no name is carried over from the old position.
 func (l *Listener) recreateDocumentSlot(ctx context.Context) error {
-	if _, err := l.maintenance.Exec(ctx, "SELECT pg_drop_replication_slot($1) FROM pg_replication_slots WHERE slot_name = $1", l.cfg.SlotName); err != nil {
+	drop := func() error {
+		_, err := l.maintenance.Exec(ctx, "SELECT pg_drop_replication_slot($1) FROM pg_replication_slots WHERE slot_name = $1", l.cfg.SlotName)
+		return err
+	}
+	return replaceDocumentSlot(l.names, l.nameStore, drop, func() (map[int64]CollectionName, pglogrepl.LSN, error) {
+		return l.createSlotWithCatalog(ctx)
+	})
+}
+
+// replaceDocumentSlot drops the old slot, creates a new one and moves the map
+// to the new slot's names. A new slot whose map cannot be saved is dropped
+// again: kept, it would stream while the saved map still names the old
+// position, and a restart would resume under those names. The map in memory
+// stays the new slot's and due to be saved, should that drop fail too.
+func replaceDocumentSlot(names *NameMap, store NameStore, drop func() error,
+	create func() (map[int64]CollectionName, pglogrepl.LSN, error)) error {
+	if err := drop(); err != nil {
 		return fmt.Errorf("dropping invalidated slot: %w", err)
 	}
-	known, point, err := l.createSlotWithCatalog(ctx)
+	known, point, err := create()
 	if err != nil {
 		return err
 	}
-	if err := l.nameStore.Save(StateOf(point, known)); err != nil {
+	names.Reset(point, known)
+	if err := store.Save(StateOf(point, known)); err != nil {
+		names.Unsaved()
+		if dropErr := drop(); dropErr != nil {
+			slog.Error("documentdb: could not drop the new slot whose map was not saved; drop it by hand", "error", dropErr)
+		}
 		return fmt.Errorf("saving the collection-name map: %w", err)
 	}
-	l.names.Reset(point, known)
 	return nil
 }
 

@@ -4,7 +4,6 @@ package postgres
 
 import (
 	"context"
-	"errors"
 	"testing"
 	"time"
 
@@ -62,8 +61,8 @@ func TestDocumentModePublishesDocumentsUnderTheirCollectionAndFollowsARename(t *
 	_, ch, stop := documentListener(t, connStr, store)
 	defer stop()
 
-	if store.saves != 1 || store.state.Collections["5"].Collection != "orders" {
-		t.Fatalf("the first map was not saved from the slot's snapshot: %+v", store.state)
+	if state, saves := store.snapshot(); saves != 1 || state.Collections["5"].Collection != "orders" {
+		t.Fatalf("the first map was not saved from the slot's snapshot: %+v", state)
 	}
 	if _, err := admin.Exec(ctx, `INSERT INTO documentdb_data.documents_5 VALUES (1, 'a1', '{ "_id" : "a1", "owner" : "alice" }')`); err != nil {
 		t.Fatal(err)
@@ -155,10 +154,6 @@ func TestDocumentModeNamesReplayedChangesByTheirOwnTime(t *testing.T) {
 	}
 }
 
-type failingSaveStore struct{ memoryNameStore }
-
-func (failingSaveStore) Save(NamesState) error { return errors.New("kv down") }
-
 // A start that fails after creating the slot must not leave a slot with no
 // saved map, which every later start would refuse.
 func TestDocumentModeDropsTheSlotItCreatedWhenTheMapCannotBeSaved(t *testing.T) {
@@ -183,7 +178,9 @@ func TestDocumentModeDropsTheSlotItCreatedWhenTheMapCannotBeSaved(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	listener.SetNameStore(&failingSaveStore{})
+	failing := &memoryNameStore{}
+	failing.failNext(1)
+	listener.SetNameStore(failing)
 
 	if err := listener.Start(ctx); err == nil {
 		listener.Stop()

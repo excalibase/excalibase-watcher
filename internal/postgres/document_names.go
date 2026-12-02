@@ -54,6 +54,7 @@ type NameMap struct {
 	current   map[int64]CollectionName
 	changes   []nameChange
 	persisted pglogrepl.LSN // changes at or before this are in the saved state
+	unsaved   bool          // the base itself is not in the saved state
 }
 
 func NewNameMap() *NameMap {
@@ -150,7 +151,7 @@ func (m *NameMap) Rewind(lsn pglogrepl.LSN) {
 func (m *NameMap) Reset(lsn pglogrepl.LSN, known map[int64]CollectionName) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.baseLSN, m.persisted, m.changes = lsn, lsn, nil
+	m.baseLSN, m.persisted, m.changes, m.unsaved = lsn, lsn, nil, false
 	m.base = copyNames(known)
 	m.current = copyNames(known)
 }
@@ -163,10 +164,21 @@ func copyNames(from map[int64]CollectionName) map[int64]CollectionName {
 	return out
 }
 
+// Unsaved marks the base as missing from the saved state, so the next save
+// writes it even with no change to carry.
+func (m *NameMap) Unsaved() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.unsaved = true
+}
+
 // PendingAt is whether a change at or before lsn is not yet in the saved state.
 func (m *NameMap) PendingAt(lsn pglogrepl.LSN) bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	if m.unsaved {
+		return true
+	}
 	for _, change := range m.changes {
 		if change.lsn > lsn {
 			return false
@@ -212,6 +224,7 @@ func (m *NameMap) Saved(state NamesState, lsn pglogrepl.LSN) {
 	}
 	m.changes = kept
 	m.persisted = max(m.persisted, lsn)
+	m.unsaved = false
 }
 
 // StoredChange is a catalog change as saved.

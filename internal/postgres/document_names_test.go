@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"errors"
+	"sync"
 	"testing"
 
 	"github.com/excalibase/watcher-go/internal/cdc"
@@ -101,16 +102,47 @@ func TestTheMapAtAPositionHoldsOnlyWhatWasDecodedByThen(t *testing.T) {
 	}
 }
 
+// memoryNameStore is read by tests while a listener writes it.
 type memoryNameStore struct {
-	state *NamesState
-	saves int
+	mu        sync.Mutex
+	state     *NamesState
+	saves     int
+	failSaves int // the next failSaves saves fail
 }
 
-func (m *memoryNameStore) Load() (*NamesState, error) { return m.state, nil }
+func (m *memoryNameStore) Load() (*NamesState, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.state, nil
+}
+
 func (m *memoryNameStore) Save(state NamesState) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.failSaves > 0 {
+		m.failSaves--
+		return errors.New("kv down")
+	}
 	m.state = &state
 	m.saves++
 	return nil
+}
+
+// failNext makes the next count saves fail.
+func (m *memoryNameStore) failNext(count int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.failSaves = count
+}
+
+// snapshot is what was saved last and how many saves succeeded.
+func (m *memoryNameStore) snapshot() (NamesState, int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.state == nil {
+		return NamesState{}, m.saves
+	}
+	return *m.state, m.saves
 }
 
 func neverFresh(t *testing.T) func() (map[int64]CollectionName, pglogrepl.LSN, error) {
@@ -159,8 +191,8 @@ func TestANewSlotStartsFromTheSnapshotCatalogAndSavesItWithItsPosition(t *testin
 	if _, collection, _ := names.Name(5); collection != "orders" {
 		t.Fatalf("collection = %q", collection)
 	}
-	if store.saves != 1 || store.state.LSN != "0/16" || store.state.Collections["5"].Collection != "orders" {
-		t.Fatalf("saved %d times: %+v", store.saves, store.state)
+	if state, saves := store.snapshot(); saves != 1 || state.LSN != "0/16" || state.Collections["5"].Collection != "orders" {
+		t.Fatalf("saved %d times: %+v", saves, state)
 	}
 }
 
@@ -271,5 +303,136 @@ func TestACatalogInsertWithoutAReadableIdIsCounted(t *testing.T) {
 
 	if got := withheld("catalog_row_unreadable") - before; got != 1 {
 		t.Fatalf("moved by %v, want 1", got)
+	}
+}
+
+// A rename whose new image carries no readable id is followed by the old
+// names the key image holds.
+func TestARenameWithoutAnIdInTheNewImageFollowsTheOldName(t *testing.T) {
+	parser := catalogParser(t)
+
+	parser.Parse(buildKeyOnlyCatalogUpdate(catalogRelation,
+		[]testTupleVal{{'t', "shop"}, {'t', "orders"}, {'n', ""}, {'n', ""}, {'n', ""}},
+		[]testTupleVal{{'t', "shop"}, {'t', "sales"}, {'u', ""}, {'n', ""}, {'n', ""}}), "0/5")
+
+	if event := insertDocument(t, parser, relationID); event == nil || event.Table != "sales" {
+		t.Fatalf("event = %+v, want it under the new name", event)
+	}
+}
+
+// What is saved for a position holds no change decoded after it: that change
+// is not confirmed and the slot sends it again.
+func TestTheSavedChangesStopAtThePositionSaved(t *testing.T) {
+	names := NewNameMap()
+	names.Reset(pglogrepl.LSN(0x10), map[int64]CollectionName{5: {"shop", "orders"}})
+	names.Rename(pglogrepl.LSN(0x30), "shop", "orders", "sales")
+	names.Rename(pglogrepl.LSN(0x50), "shop", "sales", "refunds")
+
+	state := names.StateAt(pglogrepl.LSN(0x40), pglogrepl.LSN(0x10))
+
+	if len(state.Changes) != 1 || state.Changes[0].Collection != "sales" {
+		t.Fatalf("changes = %+v, want only the rename at 0/30", state.Changes)
+	}
+}
+
+func TestACatalogChangeTheMapCannotFollowIsCounted(t *testing.T) {
+	parser := catalogParser(t)
+	before := withheld("catalog_row_unreadable")
+
+	parser.Parse(buildDeleteMsgWithTuple(catalogRelation, 'K', nil)[:5], "0/5")
+	parser.Parse(buildDeleteMsgWithTuple(catalogRelation, 'K', []testTupleVal{{'n', ""}, {'n', ""}, {'n', ""}, {'n', ""}, {'n', ""}}), "0/6")
+	parser.Parse(buildKeyOnlyCatalogUpdate(catalogRelation,
+		[]testTupleVal{{'n', ""}, {'n', ""}, {'n', ""}, {'n', ""}, {'n', ""}},
+		[]testTupleVal{{'t', "shop"}, {'t', "sales"}, {'u', ""}, {'n', ""}, {'n', ""}}), "0/7")
+
+	if got := withheld("catalog_row_unreadable") - before; got != 3 {
+		t.Fatalf("moved by %v, want 3", got)
+	}
+}
+
+// A replaced slot is only used with its own map saved: when the save fails
+// the new slot is dropped again, and the map in memory is the new slot's,
+// still due to be saved.
+func TestARecreatedSlotWhoseMapCannotBeSavedIsDroppedAgain(t *testing.T) {
+	names := NewNameMap()
+	names.Reset(pglogrepl.LSN(0x10), map[int64]CollectionName{5: {"shop", "orders"}})
+	store := &memoryNameStore{}
+	store.failNext(1)
+	var steps []string
+	drop := func() error { steps = append(steps, "drop"); return nil }
+	create := func() (map[int64]CollectionName, pglogrepl.LSN, error) {
+		steps = append(steps, "create")
+		return map[int64]CollectionName{5: {"shop", "sales"}}, pglogrepl.LSN(0x90), nil
+	}
+
+	err := replaceDocumentSlot(names, store, drop, create)
+
+	if err == nil {
+		t.Fatal("a slot without a saved map was kept")
+	}
+	if len(steps) != 3 || steps[2] != "drop" {
+		t.Fatalf("steps = %v, want drop, create, drop", steps)
+	}
+	if _, collection, _ := names.Name(5); collection != "sales" {
+		t.Fatalf("collection = %q, the old slot's names survived", collection)
+	}
+	if !names.PendingAt(pglogrepl.LSN(0x90)) {
+		t.Fatal("the unsaved map is not due to be saved")
+	}
+}
+
+func TestARecreatedSlotSavesItsMapAndKeepsTheSlot(t *testing.T) {
+	names := NewNameMap()
+	store := &memoryNameStore{}
+	drops := 0
+	drop := func() error { drops++; return nil }
+	create := func() (map[int64]CollectionName, pglogrepl.LSN, error) {
+		return map[int64]CollectionName{5: {"shop", "sales"}}, pglogrepl.LSN(0x90), nil
+	}
+
+	if err := replaceDocumentSlot(names, store, drop, create); err != nil {
+		t.Fatal(err)
+	}
+
+	if state, saves := store.snapshot(); drops != 1 || saves != 1 || state.LSN != "0/90" {
+		t.Fatalf("drops = %d, saves = %d, state = %+v", drops, saves, state)
+	}
+	if names.PendingAt(pglogrepl.LSN(0x90)) {
+		t.Fatal("a saved map is still due")
+	}
+}
+
+func TestReplacingASlotStopsWhenTheOldOneCannotBeDropped(t *testing.T) {
+	created := false
+	err := replaceDocumentSlot(NewNameMap(), &memoryNameStore{},
+		func() error { return errors.New("slot busy") },
+		func() (map[int64]CollectionName, pglogrepl.LSN, error) { created = true; return nil, 0, nil })
+
+	if err == nil || created {
+		t.Fatalf("err = %v, created = %v", err, created)
+	}
+}
+
+func TestReplacingASlotReportsAFailedCreate(t *testing.T) {
+	err := replaceDocumentSlot(NewNameMap(), &memoryNameStore{},
+		func() error { return nil },
+		func() (map[int64]CollectionName, pglogrepl.LSN, error) { return nil, 0, errors.New("no slots left") })
+
+	if err == nil {
+		t.Fatal("a failed create was not reported")
+	}
+}
+
+func TestAnUnsavedMapIsDueUntilItIsSaved(t *testing.T) {
+	names := NewNameMap()
+	names.Reset(pglogrepl.LSN(0x10), map[int64]CollectionName{5: {"shop", "orders"}})
+	names.Unsaved()
+
+	if !names.PendingAt(pglogrepl.LSN(0x10)) {
+		t.Fatal("an unsaved map with no change is not due")
+	}
+	names.Saved(names.StateAt(pglogrepl.LSN(0x20), pglogrepl.LSN(0x10)), pglogrepl.LSN(0x20))
+	if names.PendingAt(pglogrepl.LSN(0x20)) {
+		t.Fatal("a saved map is still due")
 	}
 }
