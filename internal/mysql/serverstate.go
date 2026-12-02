@@ -1,6 +1,7 @@
 package mysql
 
 import (
+	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -11,7 +12,8 @@ import (
 	gomysql "github.com/go-mysql-org/go-mysql/mysql"
 )
 
-// settingsReadLimit bounds connecting and every answer of the settings read.
+// settingsReadLimit bounds the dial and each read and write of the settings
+// read; it limits every wait on the server, not the read as a whole.
 const settingsReadLimit = 10 * time.Second
 
 // queryer is what a connection of either kind offers the readers below.
@@ -23,7 +25,9 @@ type queryer interface {
 // and write. canal's connection has none, and a read stuck on it would hold
 // canal's lock and keep it from ever closing.
 func withTimedConn(addr, user, password string, tlsConfig *tls.Config, limit time.Duration, fn func(queryer) error) error {
-	conn, err := client.ConnectWithTimeout(addr, user, password, "", limit, func(c *client.Conn) error {
+	// ConnectWithTimeout in go-mysql v1.17.0 ignores its timeout and always
+	// dials with 10 seconds; ConnectWithContext passes it to the dialer.
+	conn, err := client.ConnectWithContext(context.Background(), addr, user, password, "", limit, func(c *client.Conn) error {
 		c.ReadTimeout, c.WriteTimeout = limit, limit
 		if tlsConfig != nil {
 			c.SetTLSConfig(tlsConfig)
