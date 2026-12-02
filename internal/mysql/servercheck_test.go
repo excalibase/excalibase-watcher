@@ -7,7 +7,7 @@ import (
 )
 
 func goodSettings() serverSettings {
-	return serverSettings{LogBin: "1", BinlogFormat: "ROW", RowImage: "FULL", GTIDMode: "ON", EnforceGTID: "ON"}
+	return serverSettings{LogBin: "1", BinlogFormat: "ROW", RowImage: "FULL", GTIDMode: "ON", EnforceGTID: "ON", RowValueOptions: ""}
 }
 
 var replicationGrants = []string{
@@ -32,6 +32,7 @@ func TestCheckServerNamesEverySettingThatIsWrong(t *testing.T) {
 		"gtid permitted": {func(s *serverSettings) { s.GTIDMode = "ON_PERMISSIVE" }, "gtid_mode"},
 		"no consistency": {func(s *serverSettings) { s.EnforceGTID = "OFF" }, "enforce_gtid_consistency"},
 		"warn only":      {func(s *serverSettings) { s.EnforceGTID = "WARN" }, "enforce_gtid_consistency"},
+		"partial json":   {func(s *serverSettings) { s.RowValueOptions = "PARTIAL_JSON" }, "binlog_row_value_options"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {

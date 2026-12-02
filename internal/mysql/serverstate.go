@@ -35,10 +35,11 @@ func readSettings(c *canal.Canal) (serverSettings, error) {
 	if err != nil {
 		return settings, fmt.Errorf("reading binlog settings: %w", err)
 	}
-	if result.RowNumber() != 1 || result.ColumnNumber() != 5 {
+	if result.RowNumber() != 1 || result.ColumnNumber() != 6 {
 		return settings, fmt.Errorf("reading binlog settings: unexpected result of %d rows", result.RowNumber())
 	}
-	fields := []*string{&settings.LogBin, &settings.BinlogFormat, &settings.RowImage, &settings.GTIDMode, &settings.EnforceGTID}
+	fields := []*string{&settings.LogBin, &settings.BinlogFormat, &settings.RowImage, &settings.GTIDMode, &settings.EnforceGTID,
+		&settings.RowValueOptions}
 	for i, field := range fields {
 		if *field, err = result.GetString(0, i); err != nil {
 			return settings, fmt.Errorf("reading binlog settings: %w", err)
