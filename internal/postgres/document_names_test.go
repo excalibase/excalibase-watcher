@@ -1,0 +1,178 @@
+package postgres
+
+import (
+	"errors"
+	"testing"
+
+	"github.com/excalibase/watcher-go/internal/cdc"
+	"github.com/jackc/pglogrepl"
+	"go.mongodb.org/mongo-driver/v2/bson"
+)
+
+const catalogRelation = 20
+
+func catalogParser(t *testing.T) *Parser {
+	t.Helper()
+	parser := documentParser(t)
+	parser.Parse(buildKeyedRelationMsg(catalogRelation, "documentdb_api_catalog", "collections", []testCol{
+		{"database_name", 25}, {"collection_name", 25}, {"collection_id", 20}, {"shard_key", bsonTypeOID}, {"collection_uuid", 2950},
+	}, "database_name", "collection_name"), "0/1")
+	return parser
+}
+
+func catalogRow(database, collection, id string) []testTupleVal {
+	return []testTupleVal{{'t', database}, {'t', collection}, {'t', id}, {'n', ""}, {'n', ""}}
+}
+
+func insertDocument(t *testing.T, parser *Parser, relation uint32) *cdc.Event {
+	return parser.Parse(buildInsertMsg(relation, documentTuple(t, bson.D{{Key: "_id", Value: "a1"}})), "0/9")
+}
+
+func TestACatalogInsertNamesTheCollectionAndPublishesNothing(t *testing.T) {
+	parser := catalogParser(t)
+	parser.Parse(buildRelationMsg(21, documentSchema, "documents_6", []testCol{{"shard_key_value", 20}, {"object_id", bsonTypeOID}, {"document", bsonTypeOID}}), "0/1")
+
+	if event := parser.Parse(buildInsertMsg(catalogRelation, catalogRow("shop", "refunds", "6")), "0/2"); event != nil {
+		t.Fatalf("the catalog row was published: %+v", event)
+	}
+
+	if event := insertDocument(t, parser, 21); event == nil || event.Schema != "shop" || event.Table != "refunds" {
+		t.Fatalf("event = %+v", event)
+	}
+}
+
+// A rename is an update of the catalog's primary key: the old image holds only
+// the old names, the new image the id. Events before it keep the old name,
+// events after it take the new one, because the map moves in stream order.
+func TestARenameRenamesTheEventsThatFollowIt(t *testing.T) {
+	parser := catalogParser(t)
+
+	before := insertDocument(t, parser, relationID)
+	renamed := buildKeyOnlyCatalogUpdate(catalogRelation, []testTupleVal{{'t', "shop"}, {'t', "orders"}, {'n', ""}, {'n', ""}, {'n', ""}},
+		catalogRow("shop", "sales", "5"))
+	if event := parser.Parse(renamed, "0/5"); event != nil {
+		t.Fatalf("the rename was published: %+v", event)
+	}
+	after := insertDocument(t, parser, relationID)
+
+	if before.Table != "orders" || after.Table != "sales" {
+		t.Fatalf("before = %s, after = %s", before.Table, after.Table)
+	}
+}
+
+func buildKeyOnlyCatalogUpdate(relID uint32, key, next []testTupleVal) []byte {
+	buf := []byte{'U'}
+	buf = appendUint32(buf, relID)
+	buf = append(buf, 'K')
+	buf = appendTupleData(buf, key)
+	buf = append(buf, 'N')
+	return appendTupleData(buf, next)
+}
+
+// A catalog delete carries only the database and collection name, no id: it is
+// removed by name.
+func TestADroppedCollectionNoLongerResolves(t *testing.T) {
+	parser := catalogParser(t)
+
+	parser.Parse(buildDeleteMsgWithTuple(catalogRelation, 'K', []testTupleVal{{'t', "shop"}, {'t', "orders"}, {'n', ""}, {'n', ""}, {'n', ""}}), "0/5")
+
+	if event := insertDocument(t, parser, relationID); event != nil {
+		t.Fatalf("a dropped collection still resolved: %+v", event)
+	}
+}
+
+func TestTheMapAtAPositionHoldsOnlyWhatWasDecodedByThen(t *testing.T) {
+	names := NewNameMap()
+	names.Set(pglogrepl.LSN(10), 1, "shop", "orders")
+	names.Set(pglogrepl.LSN(20), 2, "shop", "refunds")
+	names.Rename(pglogrepl.LSN(30), "shop", "orders", "sales")
+
+	at20 := names.MapAt(pglogrepl.LSN(20))
+	at30 := names.MapAt(pglogrepl.LSN(30))
+
+	if len(at20) != 2 || at20[1].Collection != "orders" {
+		t.Fatalf("at 20: %v", at20)
+	}
+	if at30[1].Collection != "sales" {
+		t.Fatalf("at 30: %v", at30)
+	}
+	if database, collection, _ := names.Name(1); database != "shop" || collection != "sales" {
+		t.Fatalf("latest: %s.%s", database, collection)
+	}
+}
+
+type memoryNameStore struct {
+	state *NamesState
+	saves int
+}
+
+func (m *memoryNameStore) Load() (*NamesState, error) { return m.state, nil }
+func (m *memoryNameStore) Save(state NamesState) error {
+	m.state = &state
+	m.saves++
+	return nil
+}
+
+func neverFresh(t *testing.T) func() (map[int64]CollectionName, pglogrepl.LSN, error) {
+	return func() (map[int64]CollectionName, pglogrepl.LSN, error) {
+		t.Fatal("the catalog was read although the slot already existed")
+		return nil, 0, nil
+	}
+}
+
+// The slot exists but its map is gone: reading the catalog now would label the
+// replayed events with today's names, so the watcher does not start.
+func TestAnExistingSlotWithoutItsSavedMapRefusesToStart(t *testing.T) {
+	_, err := StartNames(true, &memoryNameStore{}, neverFresh(t))
+
+	if !errors.Is(err, ErrNameMapLost) {
+		t.Fatalf("err = %v, want ErrNameMapLost", err)
+	}
+}
+
+func TestAnExistingSlotResumesFromItsSavedMap(t *testing.T) {
+	store := &memoryNameStore{state: &NamesState{LSN: "0/16", Collections: map[string]CollectionName{"5": {Database: "shop", Collection: "orders"}}}}
+
+	names, err := StartNames(true, store, neverFresh(t))
+
+	if err != nil {
+		t.Fatal(err)
+	}
+	if database, collection, ok := names.Name(5); !ok || database != "shop" || collection != "orders" {
+		t.Fatalf("name = %s.%s %v", database, collection, ok)
+	}
+}
+
+// A new slot starts from the catalog as of the slot's own snapshot, and the
+// map and its position are one saved value.
+func TestANewSlotStartsFromTheSnapshotCatalogAndSavesItWithItsPosition(t *testing.T) {
+	store := &memoryNameStore{}
+	fresh := func() (map[int64]CollectionName, pglogrepl.LSN, error) {
+		return map[int64]CollectionName{5: {Database: "shop", Collection: "orders"}}, pglogrepl.LSN(0x16), nil
+	}
+
+	names, err := StartNames(false, store, fresh)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, collection, _ := names.Name(5); collection != "orders" {
+		t.Fatalf("collection = %q", collection)
+	}
+	if store.saves != 1 || store.state.LSN != "0/16" || store.state.Collections["5"].Collection != "orders" {
+		t.Fatalf("saved %d times: %+v", store.saves, store.state)
+	}
+}
+
+func TestAnUnreadableSavedMapRefusesToStartToo(t *testing.T) {
+	_, err := StartNames(true, failingNameStore{}, neverFresh(t))
+
+	if err == nil {
+		t.Fatal("started without knowing the names")
+	}
+}
+
+type failingNameStore struct{}
+
+func (failingNameStore) Load() (*NamesState, error) { return nil, errors.New("kv down") }
+func (failingNameStore) Save(NamesState) error      { return nil }

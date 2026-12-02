@@ -16,17 +16,12 @@ const (
 	relationID  = 7
 )
 
-type staticNames map[int64][2]string
-
-func (names staticNames) Name(id int64) (database, collection string, ok bool) {
-	pair, found := names[id]
-	return pair[0], pair[1], found
-}
-
 func documentParser(t *testing.T) *Parser {
 	t.Helper()
 	parser := NewParser(nil, false, nil)
-	parser.EnableDocuments(staticNames{5: {"shop", "orders"}})
+	names := NewNameMap()
+	names.Set(0, 5, "shop", "orders")
+	parser.EnableDocuments(names)
 	parser.Parse(buildRelationMsg(relationID, documentSchema, "documents_5", []testCol{
 		{"shard_key_value", 20}, {"object_id", bsonTypeOID}, {"document", bsonTypeOID},
 	}), "0/1")

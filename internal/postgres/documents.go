@@ -37,28 +37,96 @@ const (
 
 var documentTableName = regexp.MustCompile(`^documents_(\d+)$`)
 
-// CollectionNames resolves a data table's collection id to the database and
-// collection it holds, as they were at the position being decoded.
-type CollectionNames interface {
-	Name(id int64) (database, collection string, ok bool)
-}
+// catalogSchema and catalogTable name DocumentDB's collection catalog, which
+// is part of the publication so renames and drops arrive in stream order.
+const (
+	catalogSchema = "documentdb_api_catalog"
+	catalogTable  = "collections"
+)
 
 type documentMode struct {
-	names  CollectionNames
+	names  *NameMap
 	warned map[string]struct{}
 }
 
 // EnableDocuments makes the parser read DocumentDB's data tables as MongoDB
 // collections: schema is the database, table the collection, and the event
 // carries the document. A change whose image is not whole is withheld.
-func (p *Parser) EnableDocuments(names CollectionNames) {
+func (p *Parser) EnableDocuments(names *NameMap) {
 	p.documents = &documentMode{names: names, warned: make(map[string]struct{})}
 }
 
 // isDocumentRelation is true for every table of the document schema once the
 // mode is on, so that nothing else in it can fall through to the SQL path.
 func (p *Parser) isDocumentRelation(rel *RelationInfo) bool {
-	return p.documents != nil && rel.Namespace == documentSchema
+	return p.documents != nil && (rel.Namespace == documentSchema || isCatalog(rel))
+}
+
+func isCatalog(rel *RelationInfo) bool {
+	return rel.Namespace == catalogSchema && rel.Name == catalogTable
+}
+
+// column is the text of one named column of a tuple, and whether it was sent.
+func (rel *RelationInfo) column(tuple []tupleColumn, name string) (string, bool) {
+	index := slices.Index(rel.Columns, name)
+	if index < 0 || index >= len(tuple) || tuple[index].kind != 't' {
+		return "", false
+	}
+	return tuple[index].value, true
+}
+
+// catalogRow reads the names and id a catalog tuple carries; a column the
+// message did not send is empty (a key-only image has no id).
+func (rel *RelationInfo) catalogRow(tuple []tupleColumn) (database, collection string, id int64, hasID bool) {
+	database, _ = rel.column(tuple, "database_name")
+	collection, _ = rel.column(tuple, "collection_name")
+	if text, sent := rel.column(tuple, "collection_id"); sent {
+		if parsed, err := strconv.ParseInt(text, 10, 64); err == nil {
+			id, hasID = parsed, true
+		}
+	}
+	return database, collection, id, hasID
+}
+
+func (p *Parser) followCatalogInsert(buf *reader, rel *RelationInfo) {
+	buf.readByte() // tuple type
+	database, collection, id, hasID := rel.catalogRow(readTuple(buf))
+	if hasID && database != "" && collection != "" {
+		p.documents.names.Set(p.txnFinalLSN, id, database, collection)
+	}
+}
+
+// followCatalogUpdate handles a rename, which changes the catalog's key: the
+// old image holds the old names, the new one the id.
+func (p *Parser) followCatalogUpdate(buf *reader, rel *RelationInfo) {
+	var oldTuple, newTuple []tupleColumn
+	tupleType := buf.readByte()
+	if tupleType == 'K' || tupleType == 'O' {
+		oldTuple = readTuple(buf)
+		tupleType = buf.readByte()
+	}
+	if tupleType == 'N' {
+		newTuple = readTuple(buf)
+	}
+	oldDatabase, oldCollection, _, _ := rel.catalogRow(oldTuple)
+	database, collection, id, hasID := rel.catalogRow(newTuple)
+	switch {
+	case hasID && database != "" && collection != "":
+		p.documents.names.Set(p.txnFinalLSN, id, database, collection)
+	case oldCollection != "" && collection != "":
+		p.documents.names.Rename(p.txnFinalLSN, oldDatabase, oldCollection, collection)
+	}
+}
+
+func (p *Parser) followCatalogDelete(buf *reader, rel *RelationInfo) {
+	if buf.remaining() == 0 {
+		return
+	}
+	buf.readByte() // tuple type
+	database, collection, _, _ := rel.catalogRow(readTuple(buf))
+	if database != "" && collection != "" {
+		p.documents.names.RemoveByName(p.txnFinalLSN, database, collection)
+	}
 }
 
 type tupleColumn struct {
@@ -152,6 +220,10 @@ func (p *Parser) documentEvent(kind cdc.EventType, op, database, collection, dat
 }
 
 func (p *Parser) parseDocumentInsert(buf *reader, rel *RelationInfo, lsn string) *cdc.Event {
+	if isCatalog(rel) {
+		p.followCatalogInsert(buf, rel)
+		return nil
+	}
 	database, collection, ok := p.collectionOf(rel)
 	if !ok {
 		return nil
@@ -166,6 +238,10 @@ func (p *Parser) parseDocumentInsert(buf *reader, rel *RelationInfo, lsn string)
 }
 
 func (p *Parser) parseDocumentUpdate(buf *reader, rel *RelationInfo, lsn string) *cdc.Event {
+	if isCatalog(rel) {
+		p.followCatalogUpdate(buf, rel)
+		return nil
+	}
 	database, collection, ok := p.collectionOf(rel)
 	if !ok {
 		return nil
@@ -197,6 +273,10 @@ func (p *Parser) parseDocumentUpdate(buf *reader, rel *RelationInfo, lsn string)
 }
 
 func (p *Parser) parseDocumentDelete(buf *reader, rel *RelationInfo, lsn string) *cdc.Event {
+	if isCatalog(rel) {
+		p.followCatalogDelete(buf, rel)
+		return nil
+	}
 	database, collection, ok := p.collectionOf(rel)
 	if !ok {
 		return nil
