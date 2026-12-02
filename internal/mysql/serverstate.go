@@ -1,36 +1,87 @@
 package mysql
 
 import (
+	"crypto/tls"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/go-mysql-org/go-mysql/canal"
+	"github.com/go-mysql-org/go-mysql/client"
 	gomysql "github.com/go-mysql-org/go-mysql/mysql"
 )
 
+// settingsReadLimit bounds connecting and every answer of the settings read.
+const settingsReadLimit = 10 * time.Second
+
+// queryer is what a connection of either kind offers the readers below.
+type queryer interface {
+	Execute(command string, args ...any) (*gomysql.Result, error)
+}
+
+// withTimedConn runs fn on a connection of its own with a limit on every read
+// and write. canal's connection has none, and a read stuck on it would hold
+// canal's lock and keep it from ever closing.
+func withTimedConn(addr, user, password string, tlsConfig *tls.Config, limit time.Duration, fn func(queryer) error) error {
+	conn, err := client.ConnectWithTimeout(addr, user, password, "", limit, func(c *client.Conn) error {
+		c.ReadTimeout, c.WriteTimeout = limit, limit
+		if tlsConfig != nil {
+			c.SetTLSConfig(tlsConfig)
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("connecting to read the server's state: %w", err)
+	}
+	defer conn.Close()
+	return fn(conn)
+}
+
+// readServerSettings reads the binlog settings over a connection of its own.
+func readServerSettings(addr, user, password string, tlsConfig *tls.Config, limit time.Duration) (serverSettings, error) {
+	var settings serverSettings
+	err := withTimedConn(addr, user, password, tlsConfig, limit, func(c queryer) (err error) {
+		settings, err = readSettings(c)
+		return err
+	})
+	return settings, err
+}
+
 // verifyServer reads the server's binlog settings and the login's grants and
 // refuses to start when either is wrong.
-func verifyServer(c *canal.Canal, schemaName string, tables []string) error {
-	settings, err := readSettings(c)
+func verifyServer(addr, user, password string, tlsConfig *tls.Config, schemaName string, tables []string) error {
+	var settings serverSettings
+	var lines []string
+	err := withTimedConn(addr, user, password, tlsConfig, settingsReadLimit, func(c queryer) (err error) {
+		if settings, err = readSettings(c); err != nil {
+			return err
+		}
+		lines, err = readGrants(c)
+		return err
+	})
 	if err != nil {
 		return err
 	}
+	return checkServer(settings, lines, schemaName, tables)
+}
+
+func readGrants(c queryer) ([]string, error) {
 	grants, err := c.Execute("SHOW GRANTS FOR CURRENT_USER()")
 	if err != nil {
-		return fmt.Errorf("reading the login's grants: %w", err)
+		return nil, fmt.Errorf("reading the login's grants: %w", err)
 	}
 	lines := make([]string, 0, grants.RowNumber())
 	for row := 0; row < grants.RowNumber(); row++ {
 		line, err := grants.GetString(row, 0)
 		if err != nil {
-			return fmt.Errorf("reading the login's grants: %w", err)
+			return nil, fmt.Errorf("reading the login's grants: %w", err)
 		}
 		lines = append(lines, line)
 	}
-	return checkServer(settings, lines, schemaName, tables)
+	return lines, nil
 }
 
-func readSettings(c *canal.Canal) (serverSettings, error) {
+func readSettings(c queryer) (serverSettings, error) {
 	var settings serverSettings
 	result, err := c.Execute(settingsQuery)
 	if err != nil {
@@ -58,7 +109,7 @@ const (
 
 // readGIPKSetting reads the variable that exists from MySQL 8.0.30; an older
 // server has none, which is not a problem.
-func readGIPKSetting(c *canal.Canal) (string, error) {
+func readGIPKSetting(c queryer) (string, error) {
 	result, err := c.Execute(gipkQuery)
 	if err != nil {
 		var mysqlErr *gomysql.MyError
