@@ -3,6 +3,7 @@ package mysql
 import (
 	"errors"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -13,7 +14,14 @@ import (
 const (
 	fakeUser = "watcher"
 	fakePass = "pw"
+	// answerLimit is for reads that are expected to succeed; it leaves room
+	// for a loaded machine.
+	answerLimit = 5 * time.Second
 )
+
+// fakeServer generates its CA and RSA keys once, on first use, which takes
+// seconds on a loaded machine; serveFake calls it before any client dials.
+var fakeServer = sync.OnceValue(server.NewDefaultServer)
 
 // fakeMySQL answers the settings read from a table of scripted answers; a
 // missing entry for a query is an error 1064.
@@ -35,6 +43,7 @@ func (f *fakeMySQL) CheckUsernamePassword(string, string) bool { return true }
 
 func serveFake(t *testing.T, handler server.Handler) string {
 	t.Helper()
+	fake := fakeServer()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -47,7 +56,7 @@ func serveFake(t *testing.T, handler server.Handler) string {
 				return
 			}
 			go func() {
-				session, err := server.NewConn(conn, fakeUser, fakePass, handler)
+				session, err := fake.NewConn(conn, fakeUser, fakePass, handler)
 				if err != nil {
 					return
 				}
@@ -83,7 +92,7 @@ func goodAnswers(t *testing.T) map[string]func() (*gomysql.Result, error) {
 func TestTheSettingsAreReadOverTheirOwnConnection(t *testing.T) {
 	addr := serveFake(t, &fakeMySQL{answers: goodAnswers(t)})
 
-	settings, err := readServerSettings(addr, fakeUser, fakePass, nil, time.Second)
+	settings, err := readServerSettings(addr, fakeUser, fakePass, nil, answerLimit)
 
 	if err != nil {
 		t.Fatal(err)
@@ -134,7 +143,7 @@ func TestAServerWithoutTheGIPKVariableIsReadAsNotApplicable(t *testing.T) {
 	}
 	addr := serveFake(t, &fakeMySQL{answers: answers})
 
-	settings, err := readServerSettings(addr, fakeUser, fakePass, nil, time.Second)
+	settings, err := readServerSettings(addr, fakeUser, fakePass, nil, answerLimit)
 
 	if err != nil || settings.ShowGIPK != gipkNotApplicable {
 		t.Fatalf("settings = %+v, err = %v", settings, err)
@@ -148,7 +157,7 @@ func TestOtherErrorsOnTheGIPKReadAreNotTakenForNotApplicable(t *testing.T) {
 		answers[gipkQuery] = func() (*gomysql.Result, error) { return nil, gomysql.NewError(code, "refused") }
 		addr := serveFake(t, &fakeMySQL{answers: answers})
 
-		if _, err := readServerSettings(addr, fakeUser, fakePass, nil, time.Second); err == nil {
+		if _, err := readServerSettings(addr, fakeUser, fakePass, nil, answerLimit); err == nil {
 			t.Errorf("error %d was taken for a server without the variable", code)
 		}
 	}
