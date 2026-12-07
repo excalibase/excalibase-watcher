@@ -249,6 +249,7 @@ func (p *Parser) documentEvent(kind cdc.EventType, op, database, collection, dat
 	event := cdc.NewEvent(kind, database, collection, data, op, lsn)
 	event.KeyColumns = []string{documentKey}
 	event.Whole = true
+	event.Kind = cdc.KindDocument
 	return &event
 }
 

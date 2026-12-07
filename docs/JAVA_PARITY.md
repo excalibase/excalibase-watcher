@@ -27,6 +27,7 @@ The Go watcher publishes CDC events with a byte-compatible JSON payload so consu
 | `lsn` | string | PG: LSN `0/1A2B3C4D`. MySQL: `file:pos` |
 | `timestamp` | int64 | epoch millis when the watcher created the event |
 | `sourceTimestamp` | int64 | epoch millis from the DB (PG: BEGIN commit time; MySQL: binlog event header). 0 if unknown |
+| `kind` | string | `document` on a DocumentDB document change (schema is the database, table the collection); absent on a row |
 
 ## Data field
 

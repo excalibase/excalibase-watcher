@@ -283,6 +283,29 @@ func TestADocumentEventIsMarkedWhole(t *testing.T) {
 	}
 }
 
+// A row of a table named like the database and collection shares the
+// project's subject, so the kind on the wire is what keeps them apart.
+func TestADocumentEventIsSentAsADocument(t *testing.T) {
+	parser := documentParser(t)
+
+	event := parser.Parse(buildInsertMsg(relationID, documentTuple(t, bson.D{{Key: "_id", Value: "a1"}})), "0/2")
+	if event == nil {
+		t.Fatal("no event")
+	}
+	wire, err := json.Marshal(event)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var sent map[string]any
+	if err := json.Unmarshal(wire, &sent); err != nil {
+		t.Fatal(err)
+	}
+	if sent["kind"] != "document" {
+		t.Fatalf("kind = %v in %s, want document", sent["kind"], wire)
+	}
+}
+
 func TestADocumentTableWhoseIdOverflowsIsCounted(t *testing.T) {
 	parser := documentParser(t)
 	parser.Parse(buildRelationMsg(31, documentSchema, "documents_99999999999999999999", []testCol{
