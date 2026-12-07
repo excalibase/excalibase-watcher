@@ -16,6 +16,19 @@ func TestARowEventCarriesNoKind(t *testing.T) {
 	}
 }
 
+func TestADocumentEventNamesItsKindOnTheWire(t *testing.T) {
+	event := NewEvent(Insert, "app", "orders", `{"_id":1}`, "", "0/1")
+	event.Kind = KindDocument
+
+	wire, err := json.Marshal(event)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(wire), `"kind":"document"`) {
+		t.Fatalf("the engine reads the lower-case key kind: %s", wire)
+	}
+}
+
 func TestTruncatingADocumentKeepsItsKind(t *testing.T) {
 	event := NewEvent(Insert, "app", "orders", `{"_id":1}`, "", "0/1")
 	event.Kind = KindDocument
