@@ -74,6 +74,10 @@ func (t *EventType) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// KindDocument marks a change of a DocumentDB document: Schema is its
+// database and Table its collection.
+const KindDocument = "document"
+
 type Event struct {
 	Type            EventType `json:"type"`
 	Schema          string    `json:"schema"`
@@ -83,6 +87,10 @@ type Event struct {
 	LSN             string    `json:"lsn,omitempty"`
 	Timestamp       int64     `json:"timestamp"`
 	SourceTimestamp int64     `json:"sourceTimestamp"`
+	// Kind is KindDocument for a DocumentDB document change and empty for a
+	// row: both share the project's subjects, and a table may be named like
+	// a database and collection.
+	Kind string `json:"kind,omitempty"`
 	// SourceID identifies the change at its source (same value on every
 	// re-read), so the publisher can dedupe; empty when there is no position.
 	SourceID string `json:"-"`
