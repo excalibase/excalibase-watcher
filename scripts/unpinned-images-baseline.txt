@@ -1,0 +1,11 @@
+# Known unpinned image references (EXC-332): path<TAB>reference. scripts/unpinned_images.py fails on one that is not
+# listed and on a line that no longer matches, so this list only shrinks.
+# Dockerfile bases and test compose files: build and local-test inputs.
+docker-compose.yml	mysql:8.0
+docker-compose.yml	nats:2.10
+docker-compose.yml	postgres:16
+Dockerfile	gcr.io/distroless/static:nonroot
+Dockerfile	golang:1.27.4-alpine
+e2e/docker-compose.e2e.yml	mysql:8.0
+e2e/docker-compose.e2e.yml	nats:2.10
+e2e/docker-compose.e2e.yml	postgres:16

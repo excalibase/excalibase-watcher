@@ -5,3 +5,5 @@ dist/
 *.out
 .env
 e2e/tls/
+__pycache__/
+*.pyc

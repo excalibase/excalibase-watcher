@@ -168,7 +168,7 @@ nats:
   # unique subjectPrefix (e.g. 'cdc.tenant-a') that falls under the wildcard.
   streamInit:
     enabled: false
-    image: "natsio/nats-box:latest"
+    image: "natsio/nats-box:0.14.5@sha256:0784ab710aefaf6ef037ed797ee7dcde613c6ad208c4dbff1945fc7c1b5b5375"
     subjects: "cdc.>"               # wildcard — covers every subject prefix
     discard: "old"
     replicas: 1
