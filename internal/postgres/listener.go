@@ -13,6 +13,7 @@ import (
 
 	"github.com/excalibase/watcher-go/internal/cdc"
 	"github.com/excalibase/watcher-go/internal/config"
+	"github.com/excalibase/watcher-go/internal/deadpeer"
 	"github.com/excalibase/watcher-go/internal/metrics"
 	"github.com/excalibase/watcher-go/internal/schema"
 	"github.com/jackc/pglogrepl"
@@ -480,7 +481,12 @@ func (l *Listener) openReplicationConn(ctx context.Context) (*pgconn.PgConn, err
 		}
 	}
 	connStr = ensureReplicationParam(connStr)
-	conn, err := pgconn.Connect(ctx, connStr)
+	connCfg, err := pgconn.ParseConfig(connStr)
+	if err != nil {
+		return nil, fmt.Errorf("connecting: %w", err)
+	}
+	connCfg.DialFunc = deadpeer.DialContext
+	conn, err := pgconn.ConnectConfig(ctx, connCfg)
 	if err != nil {
 		return nil, fmt.Errorf("connecting: %w", err)
 	}
@@ -608,7 +614,17 @@ func (l *Listener) runSnapshot(ctx context.Context) error {
 
 // connectStandard creates a standard (non-replication) pgx connection.
 func connectStandard(ctx context.Context, cfg config.PostgresConfig) (*pgx.Conn, error) {
-	return pgx.Connect(ctx, standardConnString(cfg))
+	return connectSQL(ctx, standardConnString(cfg))
+}
+
+// connectSQL is pgx.Connect with sockets that give up on a vanished server.
+func connectSQL(ctx context.Context, connStr string) (*pgx.Conn, error) {
+	connCfg, err := pgx.ParseConfig(connStr)
+	if err != nil {
+		return nil, err
+	}
+	connCfg.DialFunc = deadpeer.DialContext
+	return pgx.ConnectConfig(ctx, connCfg)
 }
 
 // newMaintenancePool is a tiny lazily-connecting pool for periodic SQL
@@ -619,6 +635,7 @@ func newMaintenancePool(ctx context.Context, cfg config.PostgresConfig) (*pgxpoo
 	if err != nil {
 		return nil, err
 	}
+	poolCfg.ConnConfig.DialFunc = deadpeer.DialContext
 	poolCfg.MaxConns = 3
 	poolCfg.MinConns = 0
 	poolCfg.MaxConnIdleTime = time.Minute

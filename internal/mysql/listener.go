@@ -16,6 +16,7 @@ import (
 
 	"github.com/excalibase/watcher-go/internal/cdc"
 	"github.com/excalibase/watcher-go/internal/config"
+	"github.com/excalibase/watcher-go/internal/deadpeer"
 	"github.com/excalibase/watcher-go/internal/jsonutil"
 	"github.com/go-mysql-org/go-mysql/canal"
 	gomysql "github.com/go-mysql-org/go-mysql/mysql"
@@ -189,6 +190,7 @@ func (l *Listener) buildCanalConfig() (*canal.Config, error) {
 	}
 	cfg := canal.NewDefaultConfig()
 	cfg.TLSConfig = tlsConfig
+	cfg.Dialer = deadpeer.DialContext
 	cfg.Addr = l.cfg.Host
 	cfg.User = l.cfg.Username
 	cfg.Password = l.cfg.Password
