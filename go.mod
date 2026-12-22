@@ -1,6 +1,6 @@
 module github.com/excalibase/watcher-go
 
-go 1.26.10
+go 1.26.12
 
 require (
 	github.com/docker/docker v28.5.2+incompatible
