@@ -61,6 +61,8 @@ Endpoints on `:8080`:
 
 Slot gauges are sampled from `pg_replication_slots` every `postgres.slot_stats_interval_seconds` (default 15, env `WATCHER_POSTGRES_SLOT_STATS_INTERVAL_SECONDS`) over a small maintenance pool that reconnects on its own after a database restart or hibernation. Lag is derived from the Postgres commit timestamp, so it also measures clock skew between the database and the watcher.
 
+A database server that vanishes without closing its sockets (node or network loss) is given up on after 25 s, then the watcher reconnects. On Linux this covers both idle sockets (keepalive 10 s, 3 probes 5 s apart) and unacknowledged bytes (`TCP_USER_TIMEOUT`); elsewhere only the idle case. It limits silence from the server's kernel, not how long a query runs.
+
 ### Orphaned replication slot cleanup
 
 An inactive logical slot retains WAL forever. The watcher therefore keeps an owner registry table in the source database, `excalibase_cdc_slot_owners` (`slot_name`, `owner_id`, `heartbeat_at`, `released_at`; created at startup, changes on it are never emitted as CDC events), and runs a cleanup pass at startup and every `interval_minutes`:

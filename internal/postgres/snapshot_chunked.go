@@ -15,7 +15,7 @@ import (
 func RunChunkedSnapshot(ctx context.Context, connStr, schema string, tables []string,
 	chunkSize int, handler func(cdc.Event)) error {
 
-	conn, err := pgx.Connect(ctx, connStr)
+	conn, err := connectSQL(ctx, connStr)
 	if err != nil {
 		return fmt.Errorf("connecting for snapshot: %w", err)
 	}
