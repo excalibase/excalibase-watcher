@@ -432,7 +432,7 @@ func (l *Listener) connectAndStream(ctx context.Context) error {
 	if err := l.rewindNames(ctx); err != nil {
 		return err
 	}
-	if !l.gap.noted {
+	if !l.slotNoted() {
 		l.noteSlot(ctx, l.maintenance)
 	}
 	l.tellGap()

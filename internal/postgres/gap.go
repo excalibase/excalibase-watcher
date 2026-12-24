@@ -41,6 +41,8 @@ const slotExistsSQL = `SELECT EXISTS(SELECT 1 FROM pg_replication_slots WHERE sl
 type gapState struct {
 	// marked is false where the registry cannot be kept: gaps are then told only by the run that made them.
 	marked bool
+	// unmade says the database was read-only at start: the registry is made once writing is allowed.
+	unmade bool
 	key    string
 	owner  string
 	// noted says the registry already tells that this stream has a slot.
@@ -65,6 +67,7 @@ const (
 	markerReads        = 3
 	markerReadPause    = time.Second
 	insufficientRights = "42501"
+	readOnlyDatabase   = "25006"
 )
 
 type markerStore interface {
@@ -87,8 +90,9 @@ func (l *Listener) openGapMarker(ctx context.Context, db markerStore) error {
 	l.gap.owner = l.cfg.OwnerID
 	owed, known, missing, err := readGapMarkerRetrying(ctx, db, l.gap.key, l.cfg.SlotName)
 	var refused *pgconn.PgError
-	if errors.As(err, &refused) && refused.Code == insufficientRights {
+	if errors.As(err, &refused) && (refused.Code == insufficientRights || refused.Code == readOnlyDatabase) {
 		slog.Warn("gap marker unavailable: a gap made while the watcher was down is not told", "error", err)
+		l.gap.unmade = refused.Code == readOnlyDatabase
 		return nil
 	}
 	if err != nil {
@@ -150,10 +154,18 @@ func (l *Listener) recordStream(ctx context.Context, db markerStore) {
 
 // noteSlot marks the stream as one that has a slot; a gap still to be published keeps its own note.
 func (l *Listener) noteSlot(ctx context.Context, db execer) {
+	l.gap.mu.Lock()
+	defer l.gap.mu.Unlock()
 	l.gap.noted = true
 	if l.gap.found == 0 {
 		l.writeGapMarker(ctx, db, false)
 	}
+}
+
+func (l *Listener) slotNoted() bool {
+	l.gap.mu.Lock()
+	defer l.gap.mu.Unlock()
+	return l.gap.noted
 }
 
 // oweGap records a gap before the new slot exists, so a watcher that dies in between still tells it.
@@ -195,6 +207,40 @@ func (l *Listener) tellGap() {
 	}
 }
 
+// makeRegistry makes the registry a read-only database refused at start, and writes what it would hold by now.
+func (l *Listener) makeRegistry(ctx context.Context, db markerStore, now time.Time) {
+	l.gap.mu.Lock()
+	unmade := l.gap.unmade && !now.Before(l.gap.retryAt)
+	l.gap.mu.Unlock()
+	if !unmade {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, maintenanceQueryTimeout)
+	defer cancel()
+	if err := newSlotRegistry(l.cfg.SlotName, "").ensureTable(ctx, db); err != nil {
+		l.gap.mu.Lock()
+		defer l.gap.mu.Unlock()
+		l.delayRetry(now)
+		return
+	}
+	l.gap.mu.Lock()
+	l.gap.unmade, l.gap.marked, l.gap.failed, l.gap.retryAt = false, true, 0, time.Time{}
+	owed := l.gap.toldNumber.Load() < l.gap.found
+	if owed {
+		l.writeGapMarker(ctx, db, true)
+	}
+	l.gap.mu.Unlock()
+	if !owed {
+		l.recordStream(ctx, db)
+	}
+}
+
+// delayRetry spaces out the next write after a failed one. The caller holds mu.
+func (l *Listener) delayRetry(now time.Time) {
+	l.gap.retryAt = now.Add(settleRetries[min(l.gap.failed, len(settleRetries)-1)])
+	l.gap.failed++
+}
+
 // settleGap clears the debt once the bus has acknowledged the newest gap.
 func (l *Listener) settleGap(ctx context.Context, db execer, now time.Time) {
 	l.gap.mu.Lock()
@@ -207,8 +253,7 @@ func (l *Listener) settleGap(ctx context.Context, db execer, now time.Time) {
 		l.gap.saved, l.gap.failed, l.gap.retryAt = told, 0, time.Time{}
 		return
 	}
-	l.gap.retryAt = now.Add(settleRetries[min(l.gap.failed, len(settleRetries)-1)])
-	l.gap.failed++
+	l.delayRetry(now)
 }
 
 // settleGaps runs beside the stream, which a slow or refused write must never hold.
@@ -221,6 +266,7 @@ func (l *Listener) settleGaps(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case now := <-ticker.C:
+			l.makeRegistry(ctx, l.maintenance, now)
 			l.settleGap(ctx, l.maintenance, now)
 		}
 	}

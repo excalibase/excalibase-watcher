@@ -348,3 +348,31 @@ func TestUnderADiskHoldTheGapIsToldAndSettled(t *testing.T) {
 		held.stop()
 	}
 }
+
+// A database held read-only before the watcher ever made the registry: the watcher starts, and makes the
+// registry once writing is allowed again.
+func TestAReadOnlyStartWithoutTheRegistryMakesItLater(t *testing.T) {
+	connStr, conn := gapDatabase(t)
+	cfg := makeConfig(connStr)
+	cfg.CreatePublication = false
+	execSQL(t, conn, "CREATE PUBLICATION "+cfg.PublicationName+" FOR TABLE cdc_test_users")
+	execSQL(t, conn, "ALTER SYSTEM SET default_transaction_read_only = on")
+	execSQL(t, conn, "SELECT pg_reload_conf()")
+	execSQL(t, conn, "SET default_transaction_read_only = off")
+
+	run := startGapRun(t, cfg, "cdc.p1", nil)
+	insertUser(t, conn, "one")
+	if gaps := gapsBefore(t, run, "one"); len(gaps) != 0 {
+		t.Fatalf("told of a gap: %+v", gaps)
+	}
+
+	execSQL(t, conn, "ALTER SYSTEM RESET default_transaction_read_only")
+	execSQL(t, conn, "SELECT pg_reload_conf()")
+	// The watcher's open sessions take the reloaded setting; the next retry makes the table.
+	waitUntil(t, 2*time.Minute, "the stream to be noted", func() bool {
+		var noted bool
+		err := conn.QueryRow(context.Background(),
+			"SELECT count(*) = 1 FROM "+slotOwnersTable+" WHERE slot_name LIKE '%#%' AND released_at IS NULL").Scan(&noted)
+		return err == nil && noted
+	})
+}
