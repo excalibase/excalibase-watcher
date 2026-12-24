@@ -269,3 +269,82 @@ func TestADocumentSlotMissingAtStartIsTold(t *testing.T) {
 
 	firstPublishableGap(t, run, true)
 }
+
+// Nothing but Stop clears the marker here: a restart right after a gap must not tell it again.
+func TestAPublishedGapIsSettledByAStop(t *testing.T) {
+	connStr, conn := gapDatabase(t)
+	cfg := makeConfig(connStr)
+	first := startGapRun(t, cfg, "cdc.p1", nil)
+	insertUser(t, conn, "one")
+	gapsBefore(t, first, "one")
+	first.stop()
+	dropSlotWhileDown(t, conn, cfg.SlotName)
+
+	told := startGapRun(t, cfg, "cdc.p1", nil)
+	firstPublishableGap(t, told, true)
+	told.stop()
+
+	if gapOwed(t, conn) {
+		t.Fatal("the published gap is still owed after a graceful stop")
+	}
+}
+
+// With create_slot off the watcher makes no slot: one an operator adds later was never lost.
+func TestASlotThatNeverExistedIsNotAGap(t *testing.T) {
+	connStr, conn := gapDatabase(t)
+	cfg := makeConfig(connStr)
+	cfg.CreateSlot = false
+	notes := func() (count int) {
+		if err := conn.QueryRow(context.Background(),
+			"SELECT count(*) FROM "+slotOwnersTable+" WHERE slot_name LIKE '%#%'").Scan(&count); err != nil {
+			t.Fatalf("count the notes: %v", err)
+		}
+		return count
+	}
+	first := startGapRun(t, cfg, "cdc.p1", nil)
+	first.stop()
+	if got := notes(); got != 0 {
+		t.Fatalf("notes of a slot that does not exist = %d", got)
+	}
+	execSQL(t, conn, "SELECT pg_create_logical_replication_slot('"+cfg.SlotName+"', 'pgoutput')")
+
+	run := startGapRun(t, cfg, "cdc.p1", nil)
+	insertUser(t, conn, "one")
+
+	if gaps := gapsBefore(t, run, "one"); len(gaps) != 0 {
+		t.Fatalf("a slot that never existed was told as lost: %+v", gaps)
+	}
+	if got := notes(); got != 1 {
+		t.Fatalf("notes once the slot streams = %d, want 1", got)
+	}
+}
+
+// A full disk holds the database read-only (EXC-1046): the cluster says read-only, the platform's own
+// logins, the watcher's among them, are set writable again (server-go disk_guard_sql.go).
+func TestUnderADiskHoldTheGapIsToldAndSettled(t *testing.T) {
+	for _, watcherMayWrite := range []bool{true, false} {
+		connStr, conn := gapDatabase(t)
+		cfg := makeConfig(connStr)
+		first := startGapRun(t, cfg, "cdc.p1", nil)
+		insertUser(t, conn, "one")
+		gapsBefore(t, first, "one")
+		first.stop()
+		dropSlotWhileDown(t, conn, cfg.SlotName)
+		if watcherMayWrite {
+			execSQL(t, conn, "ALTER ROLE testuser SET default_transaction_read_only = off")
+		}
+		execSQL(t, conn, "ALTER SYSTEM SET default_transaction_read_only = on")
+		execSQL(t, conn, "SELECT pg_reload_conf()")
+		execSQL(t, conn, "SET default_transaction_read_only = off")
+
+		// Told but not acknowledged: what is in the note now is what a watcher dying here would leave behind.
+		held := startGapRun(t, cfg, "cdc.p1", nil)
+		unacked := held
+		unacked.published = func(cdc.Event) {}
+		firstPublishableGap(t, unacked, true)
+		if owed := gapOwed(t, conn); owed != watcherMayWrite {
+			t.Fatalf("watcher may write = %v, gap noted = %v", watcherMayWrite, owed)
+		}
+		held.stop()
+	}
+}

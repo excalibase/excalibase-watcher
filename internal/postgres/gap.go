@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/excalibase/watcher-go/internal/cdc"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // A slot that has to be made anew leaves changes out. Subscribers are told once the new slot streams, so that
@@ -35,15 +37,39 @@ ON CONFLICT (slot_name) DO UPDATE
 
 const slotExistsSQL = `SELECT EXISTS(SELECT 1 FROM pg_replication_slots WHERE slot_name = $1)`
 
-// gapState is the listener's account of gaps. Only toldNumber is written off the listener goroutine.
+// gapState is the listener's account of gaps.
 type gapState struct {
 	// marked is false where the registry cannot be kept: gaps are then told only by the run that made them.
 	marked bool
 	key    string
 	owner  string
+	// noted says the registry already tells that this stream has a slot.
+	noted bool
+	// mu keeps a new gap's note from being overwritten by the clearing of an older one.
+	mu sync.Mutex
 	// found numbers the gaps of this run; sent and saved say how far they got.
 	found, sent, saved uint64
 	toldNumber         atomic.Uint64
+	// retryAt and failed space out the writes of a marker that cannot be cleared.
+	retryAt time.Time
+	failed  int
+}
+
+// settleEvery is how often a published gap's marker is looked at.
+const settleEvery = time.Second
+
+// settleRetries is how long to wait after each failed clearing; the last wait repeats.
+var settleRetries = []time.Duration{5 * time.Second, 30 * time.Second, time.Minute}
+
+const (
+	markerReads        = 3
+	markerReadPause    = time.Second
+	insufficientRights = "42501"
+)
+
+type markerStore interface {
+	rowQuerier
+	execer
 }
 
 // SetStreamID names the stream this watcher publishes to (its subject prefix). Call before Start.
@@ -52,45 +78,79 @@ func (l *Listener) SetStreamID(id string) {
 }
 
 // openGapMarker looks, before the slot is created, whether this stream had a slot that is now gone or still
-// owes the news of an earlier gap.
-func (l *Listener) openGapMarker(ctx context.Context, db *pgx.Conn) {
+// owes the news of an earlier gap. An error fails the start: the slot is made next, and a gap not seen now is
+// never seen. A role that may not use the registry starts without it.
+func (l *Listener) openGapMarker(ctx context.Context, db markerStore) error {
 	if l.gap.key == "" {
 		l.gap.key = l.cfg.SlotName + "#"
 	}
 	l.gap.owner = l.cfg.OwnerID
-	owed, had, err := readGapMarker(ctx, db, l.gap.key, l.cfg.SlotName)
-	if err != nil {
+	owed, known, missing, err := readGapMarkerRetrying(ctx, db, l.gap.key, l.cfg.SlotName)
+	var refused *pgconn.PgError
+	if errors.As(err, &refused) && refused.Code == insufficientRights {
 		slog.Warn("gap marker unavailable: a gap made while the watcher was down is not told", "error", err)
-		return
+		return nil
+	}
+	if err != nil {
+		return err
 	}
 	l.gap.marked = true
-	if !owed && !had {
-		return
+	l.gap.noted = known
+	if owed || missing {
+		l.oweGap(ctx, db)
 	}
-	l.oweGap(ctx, db)
+	return nil
 }
 
-// readGapMarker reports whether a gap is still unpublished, and whether the stream's slot has gone missing.
-func readGapMarker(ctx context.Context, db *pgx.Conn, key, slot string) (owed, missing bool, err error) {
+func readGapMarkerRetrying(ctx context.Context, db markerStore, key, slot string) (owed, known, missing bool, err error) {
+	for attempt := 1; ; attempt++ {
+		owed, known, missing, err = readGapMarker(ctx, db, key, slot)
+		if err == nil || attempt == markerReads {
+			return owed, known, missing, err
+		}
+		select {
+		case <-ctx.Done():
+			return false, false, false, ctx.Err()
+		case <-time.After(markerReadPause):
+		}
+	}
+}
+
+// readGapMarker reports whether a gap is still unpublished, whether the stream is known to have had a slot,
+// and whether that slot has gone missing.
+func readGapMarker(ctx context.Context, db markerStore, key, slot string) (owed, known, missing bool, err error) {
 	if err := newSlotRegistry(slot, "").ensureTable(ctx, db); err != nil {
-		return false, false, err
+		return false, false, false, err
 	}
 	err = db.QueryRow(ctx, gapMarkerReadSQL, key).Scan(&owed)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return false, false, nil
+		return false, false, false, nil
 	}
 	if err != nil {
-		return false, false, fmt.Errorf("reading the gap marker: %w", err)
+		return false, false, false, fmt.Errorf("reading the gap marker: %w", err)
 	}
 	var exists bool
 	if err := db.QueryRow(ctx, slotExistsSQL, slot).Scan(&exists); err != nil {
-		return false, false, fmt.Errorf("looking for the replication slot: %w", err)
+		return false, false, false, fmt.Errorf("looking for the replication slot: %w", err)
 	}
-	return owed, !exists, nil
+	return owed, true, !exists, nil
 }
 
-// recordStream notes, once the slot is there, that this stream has one.
-func (l *Listener) recordStream(ctx context.Context, db execer) {
+// recordStream notes that this stream has a slot, when it does.
+func (l *Listener) recordStream(ctx context.Context, db markerStore) {
+	var exists bool
+	if err := db.QueryRow(ctx, slotExistsSQL, l.cfg.SlotName).Scan(&exists); err != nil {
+		slog.Warn("could not look for the replication slot", "error", err)
+		return
+	}
+	if exists {
+		l.noteSlot(ctx, db)
+	}
+}
+
+// noteSlot marks the stream as one that has a slot; a gap still to be published keeps its own note.
+func (l *Listener) noteSlot(ctx context.Context, db execer) {
+	l.gap.noted = true
 	if l.gap.found == 0 {
 		l.writeGapMarker(ctx, db, false)
 	}
@@ -98,6 +158,8 @@ func (l *Listener) recordStream(ctx context.Context, db execer) {
 
 // oweGap records a gap before the new slot exists, so a watcher that dies in between still tells it.
 func (l *Listener) oweGap(ctx context.Context, db execer) {
+	l.gap.mu.Lock()
+	defer l.gap.mu.Unlock()
 	l.gap.found++
 	l.writeGapMarker(ctx, db, true)
 }
@@ -134,12 +196,41 @@ func (l *Listener) tellGap() {
 }
 
 // settleGap clears the debt once the bus has acknowledged the newest gap.
-func (l *Listener) settleGap(ctx context.Context) {
+func (l *Listener) settleGap(ctx context.Context, db execer, now time.Time) {
+	l.gap.mu.Lock()
+	defer l.gap.mu.Unlock()
 	told := l.gap.toldNumber.Load()
-	if told <= l.gap.saved || told < l.gap.found {
+	if told <= l.gap.saved || told < l.gap.found || now.Before(l.gap.retryAt) {
 		return
 	}
-	if l.writeGapMarker(ctx, l.maintenance, false) {
-		l.gap.saved = told
+	if l.writeGapMarker(ctx, db, false) {
+		l.gap.saved, l.gap.failed, l.gap.retryAt = told, 0, time.Time{}
+		return
 	}
+	l.gap.retryAt = now.Add(settleRetries[min(l.gap.failed, len(settleRetries)-1)])
+	l.gap.failed++
+}
+
+// settleGaps runs beside the stream, which a slow or refused write must never hold.
+func (l *Listener) settleGaps(ctx context.Context) {
+	defer l.wg.Done()
+	ticker := time.NewTicker(settleEvery)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-ticker.C:
+			l.settleGap(ctx, l.maintenance, now)
+		}
+	}
+}
+
+// settleOnStop clears a published gap's note, so that the next start does not tell it again.
+func (l *Listener) settleOnStop() {
+	if l.maintenance == nil {
+		return
+	}
+	l.gap.retryAt = time.Time{}
+	l.settleGap(context.Background(), l.maintenance, time.Now())
 }

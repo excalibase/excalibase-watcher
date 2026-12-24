@@ -159,7 +159,10 @@ func (l *Listener) Start(ctx context.Context) error {
 	// unowned slot.
 	l.setupSlotOwnership(ctx, setupConn)
 	// Before the slot is created, so that a missing one can still be seen.
-	l.openGapMarker(ctx, setupConn)
+	if err := l.openGapMarker(ctx, setupConn); err != nil {
+		_ = setupConn.Close(ctx) // the start fails on err
+		return err
+	}
 	if l.documentMode() {
 		if err := l.startDocumentNames(ctx, setupConn); err != nil {
 			setupConn.Close(ctx)
@@ -193,9 +196,10 @@ func (l *Listener) Start(ctx context.Context) error {
 
 	// Start replication + slot sampling in background
 	l.running.Store(true)
-	l.wg.Add(2)
+	l.wg.Add(3)
 	go l.listenLoop(ctx)
 	go l.sampleSlotStats(ctx)
+	go l.settleGaps(ctx)
 	l.startSlotMaintenance(ctx)
 
 	return nil
@@ -300,6 +304,7 @@ func (l *Listener) Stop() {
 		l.cancel()
 	}
 	l.wg.Wait()
+	l.settleOnStop()
 	if l.conn != nil {
 		l.conn.Close(context.Background())
 		l.conn = nil
@@ -427,6 +432,9 @@ func (l *Listener) connectAndStream(ctx context.Context) error {
 	if err := l.rewindNames(ctx); err != nil {
 		return err
 	}
+	if !l.gap.noted {
+		l.noteSlot(ctx, l.maintenance)
+	}
 	l.tellGap()
 	l.ack.NewSession()
 	state := &replicationState{lastStatus: time.Now(), lastMessage: time.Now()}
@@ -452,7 +460,6 @@ func (l *Listener) connectAndStream(ctx context.Context) error {
 		if err := l.maintainHeartbeatAndStatus(ctx, conn, state); err != nil {
 			return err
 		}
-		l.settleGap(ctx)
 	}
 
 	return nil
