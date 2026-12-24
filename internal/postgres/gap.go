@@ -140,26 +140,22 @@ func readGapMarker(ctx context.Context, db markerStore, key, slot string) (owed,
 	return owed, true, !exists, nil
 }
 
-// recordStream notes that this stream has a slot, when it does.
-func (l *Listener) recordStream(ctx context.Context, db markerStore) {
+// recordStream notes that this stream has a slot, when it does; false when that could not be done.
+func (l *Listener) recordStream(ctx context.Context, db markerStore) bool {
 	var exists bool
 	if err := db.QueryRow(ctx, slotExistsSQL, l.cfg.SlotName).Scan(&exists); err != nil {
 		slog.Warn("could not look for the replication slot", "error", err)
-		return
+		return false
 	}
-	if exists {
-		l.noteSlot(ctx, db)
-	}
+	return !exists || l.noteSlot(ctx, db)
 }
 
 // noteSlot marks the stream as one that has a slot; a gap still to be published keeps its own note.
-func (l *Listener) noteSlot(ctx context.Context, db execer) {
+func (l *Listener) noteSlot(ctx context.Context, db execer) bool {
 	l.gap.mu.Lock()
 	defer l.gap.mu.Unlock()
 	l.gap.noted = true
-	if l.gap.found == 0 {
-		l.writeGapMarker(ctx, db, false)
-	}
+	return l.gap.found > 0 || l.writeGapMarker(ctx, db, false)
 }
 
 func (l *Listener) slotNoted() bool {
@@ -223,16 +219,28 @@ func (l *Listener) makeRegistry(ctx context.Context, db markerStore, now time.Ti
 		l.delayRetry(now)
 		return
 	}
+	written := l.writeFirstRow(ctx, db)
 	l.gap.mu.Lock()
-	l.gap.unmade, l.gap.marked, l.gap.failed, l.gap.retryAt = false, true, 0, time.Time{}
-	owed := l.gap.toldNumber.Load() < l.gap.found
-	if owed {
-		l.writeGapMarker(ctx, db, true)
+	defer l.gap.mu.Unlock()
+	if !written {
+		l.delayRetry(now)
+		return
 	}
+	l.gap.unmade, l.gap.failed, l.gap.retryAt = false, 0, time.Time{}
+}
+
+// writeFirstRow writes what the new registry should hold: a gap found while there was none leaves its row,
+// owed only if it was not told, and otherwise the stream is noted when its slot exists.
+func (l *Listener) writeFirstRow(ctx context.Context, db markerStore) bool {
+	l.gap.mu.Lock()
+	l.gap.marked = true
+	found := l.gap.found
+	written := found == 0 || l.writeGapMarker(ctx, db, l.gap.toldNumber.Load() < found)
 	l.gap.mu.Unlock()
-	if !owed {
-		l.recordStream(ctx, db)
+	if found == 0 {
+		return l.recordStream(ctx, db)
 	}
+	return written
 }
 
 // delayRetry spaces out the next write after a failed one. The caller holds mu.

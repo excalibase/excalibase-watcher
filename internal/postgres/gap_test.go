@@ -17,10 +17,20 @@ type markerDB struct {
 	execs     int
 	execErr   error
 	readErr   error
+	// failWrites is how many marker writes fail; written holds the "owed" of each that did not.
+	failWrites int
+	written    []bool
 }
 
-func (d *markerDB) Exec(context.Context, string, ...any) (pgconn.CommandTag, error) {
+func (d *markerDB) Exec(_ context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
 	d.execs++
+	if sql == gapMarkerWriteSQL && d.execErr == nil {
+		if d.failWrites > 0 {
+			d.failWrites--
+			return pgconn.CommandTag{}, errors.New("connection reset")
+		}
+		d.written = append(d.written, args[2].(bool))
+	}
 	return pgconn.CommandTag{}, d.execErr
 }
 
@@ -96,5 +106,42 @@ func TestAPassingReadErrorIsTriedAgain(t *testing.T) {
 
 	if err := l.openGapMarker(context.Background(), db); err != nil || !l.gap.marked {
 		t.Fatalf("err = %v, marked = %v; want the second read to count", err, l.gap.marked)
+	}
+}
+
+func unmadeListener(found, told uint64) *Listener {
+	l := &Listener{}
+	l.gap.unmade, l.gap.noted = true, true
+	l.gap.found, l.gap.sent = found, found
+	l.gap.toldNumber.Store(told)
+	return l
+}
+
+// Without the row the next start does not know this stream had a slot, and a later loss goes untold.
+func TestAGapToldBeforeTheRegistryWasMadeStillLeavesTheStreamsRow(t *testing.T) {
+	l := unmadeListener(1, 1)
+	db := &markerDB{}
+	now := time.Now()
+
+	l.settleGap(context.Background(), db, now)
+	l.makeRegistry(context.Background(), db, now)
+
+	if !slices.Equal(db.written, []bool{false}) {
+		t.Fatalf("rows written (owed) = %v, want one that owes nothing", db.written)
+	}
+}
+
+func TestARowThatFailsRightAfterTheRegistryIsMadeIsTriedAgain(t *testing.T) {
+	l := unmadeListener(1, 0)
+	db := &markerDB{failWrites: 1}
+	now := time.Now()
+
+	l.makeRegistry(context.Background(), db, now)
+	l.makeRegistry(context.Background(), db, now.Add(time.Second))
+	l.makeRegistry(context.Background(), db, now.Add(time.Minute))
+	l.makeRegistry(context.Background(), db, now.Add(time.Hour))
+
+	if !slices.Equal(db.written, []bool{true}) {
+		t.Fatalf("rows written (owed) = %v, want the owed one, once", db.written)
 	}
 }
