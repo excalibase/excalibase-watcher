@@ -17,6 +17,8 @@ const (
 	DDL
 	Truncate
 	Heartbeat
+	// Gap says changes were missed: whoever follows the stream has to read again.
+	Gap
 )
 
 func (t EventType) String() string {
@@ -37,6 +39,8 @@ func (t EventType) String() string {
 		return "TRUNCATE"
 	case Heartbeat:
 		return "HEARTBEAT"
+	case Gap:
+		return "GAP"
 	default:
 		return "UNKNOWN"
 	}
@@ -68,6 +72,8 @@ func (t *EventType) UnmarshalJSON(data []byte) error {
 		*t = Truncate
 	case "HEARTBEAT":
 		*t = Heartbeat
+	case "GAP":
+		*t = Gap
 	default:
 		return fmt.Errorf("unknown event type: %q", s)
 	}
@@ -97,6 +103,8 @@ type Event struct {
 	// Sequence is the event's place in its listener's hand-off order, which
 	// is the order the publisher acks in; 0 when the listener does not gate.
 	Sequence uint64 `json:"-"`
+	// GapNumber tells one listener's Gap events apart; 0 on every other event.
+	GapNumber uint64 `json:"-"`
 	// DataTruncated marks an event too large for the bus, published with only
 	// its key columns (or no data) so consumers can refetch the row.
 	DataTruncated bool `json:"dataTruncated,omitempty"`

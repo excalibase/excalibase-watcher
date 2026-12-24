@@ -121,6 +121,7 @@ func startPostgres(ctx context.Context, cfg *config.Config, service *cdc.Service
 	if err != nil {
 		return nil, fmt.Errorf("creating postgres listener: %w", err)
 	}
+	pgListener.SetStreamID(cfg.NATS.SubjectPrefix)
 	if pub != nil {
 		// Wired before Start so no event can be published without being observed;
 		// the slot is only confirmed up to what NATS has acknowledged.

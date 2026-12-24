@@ -5,6 +5,7 @@ package postgres
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -314,10 +315,10 @@ func TestBeginAndCommitEvents(t *testing.T) {
 	defer conn.Close(ctx)
 	_, _ = conn.Exec(ctx, "INSERT INTO cdc_test_users (name) VALUES ('Alice')")
 
-	// Should see BEGIN, INSERT, COMMIT
+	// Should see BEGIN, INSERT, COMMIT. The watcher's own bookkeeping may show as an empty transaction first.
 	var types []cdc.EventType
 	deadline := time.After(10 * time.Second)
-	for len(types) < 3 {
+	for !slices.Contains(types, cdc.Insert) || types[len(types)-1] != cdc.Commit {
 		select {
 		case e := <-ch:
 			types = append(types, e.Type)
