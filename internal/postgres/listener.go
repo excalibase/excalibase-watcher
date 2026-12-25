@@ -50,6 +50,7 @@ type Listener struct {
 	names     *NameMap
 	nameStore NameStore
 	sampler   *slotSampler
+	gap       gapState
 
 	conn *pgconn.PgConn
 	// maintenance serves slot-stat sampling; separate from the replication
@@ -104,7 +105,12 @@ func NewListener(cfg config.PostgresConfig, service *cdc.Service) (*Listener, er
 // listener confirms every received LSN to the primary.
 func (l *Listener) PublishedObserver() func(cdc.Event) {
 	l.ack.Enable()
-	return l.ack.ObservePublished
+	return func(event cdc.Event) {
+		if event.Type == cdc.Gap {
+			l.gap.toldNumber.Store(event.GapNumber)
+		}
+		l.ack.ObservePublished(event)
+	}
 }
 
 // emit hands an event to the bus. Publishable events are numbered so the
@@ -152,6 +158,11 @@ func (l *Listener) Start(ctx context.Context) error {
 	// Registered before the slot exists so a concurrent cleanup never sees an
 	// unowned slot.
 	l.setupSlotOwnership(ctx, setupConn)
+	// Before the slot is created, so that a missing one can still be seen.
+	if err := l.openGapMarker(ctx, setupConn); err != nil {
+		_ = setupConn.Close(ctx) // the start fails on err
+		return err
+	}
 	if l.documentMode() {
 		if err := l.startDocumentNames(ctx, setupConn); err != nil {
 			setupConn.Close(ctx)
@@ -163,6 +174,7 @@ func (l *Listener) Start(ctx context.Context) error {
 			return err
 		}
 	}
+	l.recordStream(ctx, setupConn)
 	if l.cfg.CaptureDDL {
 		if err := createDDLTriggerIfNotExists(ctx, setupConn); err != nil {
 			setupConn.Close(ctx)
@@ -184,9 +196,10 @@ func (l *Listener) Start(ctx context.Context) error {
 
 	// Start replication + slot sampling in background
 	l.running.Store(true)
-	l.wg.Add(2)
+	l.wg.Add(3)
 	go l.listenLoop(ctx)
 	go l.sampleSlotStats(ctx)
+	go l.settleGaps(ctx)
 	l.startSlotMaintenance(ctx)
 
 	return nil
@@ -291,6 +304,7 @@ func (l *Listener) Stop() {
 		l.cancel()
 	}
 	l.wg.Wait()
+	l.settleOnStop()
 	if l.conn != nil {
 		l.conn.Close(context.Background())
 		l.conn = nil
@@ -346,6 +360,7 @@ func (l *Listener) recreateUnusableSlot(ctx context.Context) error {
 	if err != nil || !needsRecreating {
 		return err
 	}
+	l.oweGap(ctx, l.maintenance)
 	if l.documentMode() {
 		if err := l.recreateDocumentSlot(ctx); err != nil {
 			return err
@@ -417,6 +432,10 @@ func (l *Listener) connectAndStream(ctx context.Context) error {
 	if err := l.rewindNames(ctx); err != nil {
 		return err
 	}
+	if !l.slotNoted() {
+		l.noteSlot(ctx, l.maintenance)
+	}
+	l.tellGap()
 	l.ack.NewSession()
 	state := &replicationState{lastStatus: time.Now(), lastMessage: time.Now()}
 	l.parser.SetLSNProvider(func() string { return state.receivedLSN.String() })

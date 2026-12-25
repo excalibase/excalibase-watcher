@@ -4,7 +4,7 @@ package cdc
 // Transaction markers and heartbeats stay internal to the watcher.
 func IsPublishable(t EventType) bool {
 	switch t {
-	case Insert, Update, Delete, DDL, Truncate:
+	case Insert, Update, Delete, DDL, Truncate, Gap:
 		return true
 	default:
 		return false
