@@ -196,7 +196,7 @@ If you hit a bug in any of these, it's uncharted territory — add a test before
 
 ## Related context
 
-- Java watcher at `/home/duc/Documents/duk/excalibase-watcher` — keep payload compatible with it
+- The Java watcher came before this one: keep the payload compatible with it
 - `excalibase-graphql` needs a separate PR to make its `NatsCDCService` tenant-aware (JWT-filtered per-subscription consumers) — this is not in this repo
 - Upstream libraries worth bookmarking:
   - https://pkg.go.dev/github.com/jackc/pglogrepl
