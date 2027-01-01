@@ -2,7 +2,7 @@
 
 Standalone CDC (Change Data Capture) agent. Streams PostgreSQL WAL and MySQL binlog changes to NATS JetStream.
 
-Go rewrite of the Java/Spring Boot [excalibase-watcher](https://github.com/excalibase/excalibase-watcher). Single static binary (~27 MB), no JVM, ~30 MB memory at rest.
+Go rewrite of the Java/Spring Boot [excalibase-watcher](https://github.com/excalibase/excalibase-watcher). Single static binary, no JVM.
 
 ## What it does
 
@@ -58,6 +58,11 @@ Endpoints on `:8080`:
 | `cdc_slot_retained_wal_bytes` | gauge | WAL pinned by the slot: `pg_current_wal_lsn() − restart_lsn` (on a standby `pg_last_wal_receive_lsn()` is used) |
 | `cdc_last_event_timestamp_seconds` | gauge | Unix time the watcher last processed a WAL data record |
 | `cdc_slots_dropped_total` | counter | Orphaned replication slots dropped by the cleanup routine |
+| `cdc_slots_recreated_total` | counter | Times the watcher recreated its dropped or invalidated slot at the current position; each one is a gap in the changes |
+| `cdc_slot_wal_status{status}` | gauge | 1 for the slot's current `wal_status` (`reserved`, `extended`, `unreserved`, `lost`), 0 for the others |
+| `cdc_slot_safe_wal_bytes` | gauge | WAL that may still be written before the slot is invalidated; -1 when `max_slot_wal_keep_size` is unlimited |
+| `cdc_oversized_events_total{type}` | counter | Events too large for NATS, published with only their key columns |
+| `cdc_documentdb_events_withheld_total{reason}` | counter | DocumentDB changes not published, by `reason`: `partial_image`, `unknown_collection`, `undecodable`, `outside_documents`, `not_a_collection`, `truncate`, `catalog_row_unreadable`, `oversized` |
 
 Slot gauges are sampled from `pg_replication_slots` every `postgres.slot_stats_interval_seconds` (default 15, env `WATCHER_POSTGRES_SLOT_STATS_INTERVAL_SECONDS`) over a small maintenance pool that reconnects on its own after a database restart or hibernation. Lag is derived from the Postgres commit timestamp, so it also measures clock skew between the database and the watcher.
 
@@ -150,7 +155,7 @@ docker run --rm -v $(pwd)/config.yaml:/etc/watcher/config.yaml \
   excalibase/watcher-go --config /etc/watcher/config.yaml
 ```
 
-Image: distroless, nonroot, ~30 MB.
+Image: distroless, nonroot.
 
 ## Testing
 
@@ -167,7 +172,7 @@ E2E tests run the **real compiled binary** against real Postgres/MySQL/NATS cont
 - **Edge cases**: JSON/JSONB columns, large transactions, binary data with control chars, schema evolution mid-stream
 - **Multi-tenant**: shared-stream no-clobber, fail-fast when stream missing
 
-30 E2E tests. See `e2e/` for details.
+See `e2e/` for the tests.
 
 ## Documentation
 

@@ -173,7 +173,7 @@ The `TestE2E_SharedStream_NoTopologyClobber` test exercises exactly this scenari
 ## Troubleshooting
 
 **Both tenants configured, only one receiving events.**
-Check `nats stream info CDC | grep Subjects`. If it shows a tenant-specific prefix instead of `cdc.>`, an older (pre-fix) watcher clobbered it on boot. Delete and re-provision the stream.
+Check `nats stream info CDC | grep Subjects`. If it shows a tenant-specific prefix instead of `cdc.>`, something other than this watcher changed the stream. Delete and re-provision the stream.
 
 **Watcher exits with "NATS stream X does not exist".**
 It's telling you the truth. Provision the stream — see "Provisioning" above.
